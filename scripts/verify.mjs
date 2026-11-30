@@ -253,6 +253,12 @@ if (pkg) {
     if (extra.length > 0) problems.push(`unexpected keys ${extra.join(',')}`);
     if (problems.length > 0) bad('member duty prompts', problems.join('; '));
     else ok('member duty prompts: identical in both halves, one per non-Lead member, each names its office');
+    const gateProblems = [];
+    if (typeof hostMembers.dali !== 'string' || !hostMembers.dali.includes('autoreview')) gateProblems.push('dali must wire autoreview');
+    if (typeof hostMembers.dali !== 'string' || !hostMembers.dali.includes('path:line')) gateProblems.push('dali must cite path:line');
+    if (typeof hostMembers.dali !== 'string' || !hostMembers.dali.includes('P0')) gateProblems.push('dali must default to P0');
+    if (typeof hostMembers.yushi !== 'string' || !hostMembers.yushi.includes('可提')) gateProblems.push('yushi must demand a 可提 verdict');
+    if (gateProblems.length > 0) bad('review gate in duty prompts', gateProblems.join('; '));
   }
 
   // The association office is a Ming title (通政使), and the removed instruction
@@ -359,6 +365,11 @@ if (existsSync(PATCH_PATH)) {
     ['integration budget', '≤100 次'],
     ['retry budget', '同一失败重试 ≤2 次'],
     ['budget exhaustion disclosure', '到限未完成就交「失败 / 未验证」'],
+    ['code gate', '代码交付门禁（强制）'],
+    ['semantic checklist', '《语义评审清单》'],
+    ['autoreview wiring', 'autoreview'],
+    ['review kernel', '评审内核'],
+    ['P0 severity', 'P0'],
   ];
   const personaMissing = personaChecks.filter(([, needle]) => !patchText.includes(needle)).map(([label]) => label);
   if (personaMissing.length === 0) ok('dual-identity persona keywords');
