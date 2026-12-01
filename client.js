@@ -5903,9 +5903,14 @@ return {
 				const laneIds = new Set(lanes.map((member) => member.id));
 				// 事件列表按折叠令牌缓存：面板每次重渲染（5 秒心跳、任一 snapshot）
 				// 都重走几万行折叠行会把主线程拖死，这里只在成员窗口真变时才算一次。
-				const pulseSig = lanes.map((member) => member.id + ':' + groupFoldToken(group.views(member.id).fold)).join('|');
+				// 按 fold 对象引用比较而不调模块级令牌函数：
+				// 时间线片段化加载时该函数不在作用域；引用一致即缓存有效。
+				const pulseFolds = lanes.map((member) => group.views(member.id).fold);
 				let pulseCache = panelRef._pulseCache;
-				if (pulseCache === undefined || pulseCache.sig !== pulseSig) {
+				const cacheFresh = pulseCache !== undefined && Array.isArray(pulseCache.folds)
+					&& pulseCache.folds.length === pulseFolds.length
+					&& pulseCache.folds.every((fold, index) => fold === pulseFolds[index]);
+				if (!cacheFresh) {
 					const rawPulse = [];
 					for (const member of lanes) for (const item of pulseOf(member)) rawPulse.push(item);
 					rawPulse.sort((left, right) => left.time - right.time || left.seq - right.seq);
@@ -5921,7 +5926,7 @@ return {
 						}
 						kept.push(item);
 					}
-					pulseCache = { sig: pulseSig, pulse: kept };
+					pulseCache = { folds: pulseFolds, pulse: kept };
 					panelRef._pulseCache = pulseCache;
 				}
 				const pulse = pulseCache.pulse;
