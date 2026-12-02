@@ -2891,14 +2891,14 @@ window.__ModuleLoader__.load({
 					const child = typeof data.childId === 'string' ? data.childId : '';
 					if (child === '') continue;
 					const at = typeof data.childCreatedAt === 'number' && data.childCreatedAt > 0 ? data.childCreatedAt : event.time;
-					push({ kind: 'delegation', time: at, seq: event.seq, text: typeof data.label === 'string' ? data.label : '', tools: [], to: child, pulse: true });
+					push({ kind: 'delegation', time: at, seq: event.seq, text: typeof data.label === 'string' ? data.label : '', tools: [], to: child, origin: 'catalog', pulse: true });
 					continue;
 				}
 				if (type === 'team/member') {
 					const roster = data.member && typeof data.member === 'object' ? data.member : null;
 					const child = roster && typeof roster.id === 'string' ? roster.id : '';
 					if (child === '') continue;
-					push({ kind: 'delegation', time: event.time, seq: event.seq, text: typeof roster.name === 'string' ? roster.name : '', tools: [], to: child, pulse: true });
+					push({ kind: 'delegation', time: event.time, seq: event.seq, text: typeof roster.name === 'string' ? roster.name : '', tools: [], to: child, origin: 'roster', pulse: true });
 					continue;
 				}
 				if (type === 'tool/call') {
@@ -4414,12 +4414,14 @@ window.__ModuleLoader__.load({
 				const releaseRecord = (record) => {
 					if (record === undefined || record.released) return;
 					record.released = true;
+					if (state.loadOlder !== undefined && state.loadOlder !== null && state.loadOlder.__record === record) state.loadOlder = null;
 					if (typeof record.unsubscribe === 'function') { try { record.unsubscribe(); } catch (ignored) { /* source already gone */ } }
 					try { record.reference.release(); } catch (ignored) { /* release is once-only by contract */ }
 				};
 				const dropMember = (id) => {
 					const record = state.records.get(id);
 					if (record === undefined) return;
+					if (state.loadOlder !== undefined && state.loadOlder !== null && state.loadOlder.__record === record) state.loadOlder = null;
 					// releaseRecord 已随上游审计删除：就地释放，与 cleanup 同款。
 					try { record.unsubscribe?.(); } catch (ignored) { /* source already gone */ }
 					try { record.reference.release(); } catch (ignored) { /* release is once-only */ }
@@ -4476,7 +4478,10 @@ window.__ModuleLoader__.load({
 						}
 						// 跨 Agent 的投递记在首辅日志的前段。当前窗口只有最近几页，
 						// 打开时间线时一直向前翻，翻到头或连续翻不动为止。
-						const session = reference.binding && reference.binding.session;
+						let initialBinding = null;
+						try { initialBinding = reference.binding; } catch (error) { initialBinding = null; }
+						const session = initialBinding && initialBinding.session;
+						const boundSessionId = initialBinding && typeof initialBinding.sessionId === 'string' ? initialBinding.sessionId : null;
 						const historyChannel = source();
 						if (id === leadSessionId && activeTab === 'timeline' && session && typeof session.loadOlder === 'function' && historyChannel && typeof historyChannel.getSnapshot === 'function') {
 							// 只补最近 4 页：每次翻页都是一次真实读盘加一次快照物化，
@@ -4499,14 +4504,24 @@ window.__ModuleLoader__.load({
 						const later = source();
 						if (id === leadSessionId && activeTab === 'timeline' && session && typeof session.loadOlder === 'function' && later && typeof later.getSnapshot === 'function') {
 							const loadOlderOnce = async () => {
+								// 生命周期三道闸：入口判 released/abort；调用前判绑定仍是活的同源会话；await 后再判一次。
+								if (record.released || abort.signal.aborted) return;
 								const before = later.getSnapshot();
 								if (!before || before.hasMore !== true) return;
 								const count = Array.isArray(before.entries) ? before.entries.length : 0;
+								let live = null;
+								try { live = reference.binding; } catch (error) { live = null; }
+								const liveSession = live && live.session;
+								const liveId = live && typeof live.sessionId === 'string' ? live.sessionId : null;
+								if (record.released || abort.signal.aborted || liveSession === null || liveSession === undefined) return;
+								if (!(liveSession === session || (boundSessionId !== null && liveId === boundSessionId))) return;
 								try { await session.loadOlder(); } catch (error) { return; }
+								if (record.released || abort.signal.aborted) return;
 								const after = later.getSnapshot();
 								if (!after || !Array.isArray(after.entries) || after.entries.length <= count) return;
 								sync();
 							};
+							loadOlderOnce.__record = record;
 							if (id === leadSessionId) state.loadOlder = loadOlderOnce;
 						}
 						// After `ready` a session without any event channel can never
@@ -5887,7 +5902,7 @@ return {
 						if (typeof row.time !== 'number' || row.time <= 0) continue;
 						if (row.kind === 'delegation') {
 							const to = typeof row.to === 'string' ? row.to : '';
-							if (to !== '') rows.push({ from: member.id, to, time: row.time, seq: row.seq, kind: 'delegation', text: row.text, edge: true });
+							if (to !== '') rows.push({ from: member.id, to, time: row.time, seq: row.seq, kind: 'delegation', text: row.text, origin: typeof row.origin === 'string' ? row.origin : '', edge: true });
 							continue;
 						}
 						if (row.kind === 'settled') {
@@ -5914,15 +5929,24 @@ return {
 					const rawPulse = [];
 					for (const member of lanes) for (const item of pulseOf(member)) rawPulse.push(item);
 					rawPulse.sort((left, right) => left.time - right.time || left.seq - right.seq);
-					// 一次委派会同时产生 catalog 与 member 两条事件，相隔几十毫秒：
-					// 按 from→to 加 3 秒窗配成一条。
-					const delegated = new Set();
+					// 一次委派同时产生 catalog 与 member 两条事件（相隔可达数秒）：
+					// 只有同一 from→to、origin 不同、距锚点 ≤5s 的两条才配成一条；
+					// 配对即重置锚点，同 origin 连续与不同目标永不合并。
+					// 启发式上限（PR45 收口注记）：事件本身没有 delegation id 可锚——同一 (from,to)
+					// 的两次独立委派若恰好一条来自 catalog、一条来自 roster 且相隔 ≤5s，会被当成
+					// 同一次合并；这是按 origin 配对的已知上限，根治需事件携带 delegation id。
+					const pairAnchor = new Map();
 					const kept = [];
 					for (const item of rawPulse) {
 						if (item.kind === 'delegation') {
-							const key = item.from + '>' + item.to + '@' + Math.round(item.time / 3000);
-							if (delegated.has(key)) continue;
-							delegated.add(key);
+							const key = item.from + '>' + item.to;
+							const origin = typeof item.origin === 'string' ? item.origin : '';
+							const anchor = pairAnchor.get(key);
+							if (anchor !== undefined && origin !== '' && anchor.origin !== '' && anchor.origin !== origin && item.time - anchor.time <= 5000) {
+								pairAnchor.delete(key);
+								continue;
+							}
+							pairAnchor.set(key, { time: item.time, origin });
 						}
 						kept.push(item);
 					}
@@ -5964,6 +5988,20 @@ return {
 				const hueOf = (index) => (index === 0 ? 'hsl(217 91% 60%)' : 'hsl(' + (Math.round(index * 137.508) % 360) + ' 58% 52%)');
 				// 方块底色：同色相压到 16% 透明，边框和字形仍用纯色（对齐截图的浅底块）。
 				const hueFillOf = (index) => (index === 0 ? 'hsl(217 91% 60% / .16)' : 'hsl(' + (Math.round(index * 137.508) % 360) + ' 58% 52% / .16)');
+				// 首辅蓝按身份不按下标：id===leadSessionId 恒 0；非 lead 排进 allLanes 的
+				// 非 lead 子序列（1+位置），找不到回落 1。lead 不在首位或目标缺席时，下标 0
+				// 的普通成员不再被误染成首辅蓝，全表缺席的目标也不再回落成蓝色。
+				const colorIndexOf = (id) => {
+					if (id === leadSessionId) return 0;
+					let offset = 0;
+					for (const member of allLanes) {
+						if (member === null || member === undefined || member.id === leadSessionId) continue;
+						if (member.id === id) return 1 + offset;
+						offset += 1;
+					}
+					// 回落 1：与 allLanes 首个普通成员同色，绝不落回首辅蓝；方块/跨泳道箭头/头像的取色点均先经 laneIds.has（或直接取自 lanes）过滤，全表缺席的 id 不进泳道渲染，故该同色不显现。
+					return 1;
+				};
 				// 无事件的成员不画泳道（本步不做静默折叠，留后续）。
 				let barCount = 0;
 				// 一个协作事件一个 22px 方块，落在接收方泳道，位置对齐事件槽。
@@ -5982,8 +6020,8 @@ return {
 						from: item.from,
 						to: item.to,
 						text: item.text,
-						hue: hueOf(Math.max(0, lanes.findIndex((member) => member.id === item.to))),
-						fill: hueFillOf(Math.max(0, lanes.findIndex((member) => member.id === item.to)))
+						hue: hueOf(colorIndexOf(item.to)),
+						fill: hueFillOf(colorIndexOf(item.to))
 					};
 					if (laneIds.has(item.to)) {
 						const bucket = squaresByLane.get(item.to) || [];
@@ -5998,7 +6036,7 @@ return {
 				const laneYs = new Map();
 				let laneCursorY = 0;
 				const laneNodes = lanes.filter(laneHasWork).map((member) => {
-					const laneIndex = lanes.findIndex((candidate) => candidate !== null && candidate !== undefined && candidate.id === member.id);
+					const laneIndex = colorIndexOf(member.id);
 					const rows = eventsOf(member);
 					const hue = hueOf(laneIndex);
 					// 事件方块（P0-3）按 kind 语义色，与 hueOf 任务条家族色分层。
@@ -6211,7 +6249,7 @@ return {
 							h('div', { key: 'chips', style: { position: 'relative', flex: '1 1 auto', minWidth: axisWidth, height: 26 } }, taskHistory.filter((item, index, list) => item.status === 'in_progress' && list.findIndex((candidate) => candidate.id === item.id && candidate.status === 'in_progress') === index).map((item) => {
 							const at = Math.round(xOfIndex(indexOfTime(item.time)) - 15);
 							const number = item.id.replace(/^task-/, '');
-							const ownerIndex = lanes.findIndex((member) => member.id === item.ownerId);
+							const ownerIndex = colorIndexOf(item.ownerId);
 							const ownerHue = hueOf(Math.max(0, ownerIndex));
 							return h('span', {
 								key: 'task#' + item.id,
@@ -6237,7 +6275,7 @@ return {
 								const toY = laneYs.get(edge.to);
 								if (fromY === undefined || toY === undefined) return null;
 								const x = Math.round(xOfIndex(edge.index));
-								const laneIndex = lanes.findIndex((candidate) => candidate && candidate.id === edge.from);
+								const laneIndex = colorIndexOf(edge.from);
 								const color = hueOf(Math.max(0, laneIndex));
 								const down = toY >= fromY;
 								const tip = down ? toY - 16 : toY + 16;
