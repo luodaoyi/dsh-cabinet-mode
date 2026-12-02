@@ -1744,6 +1744,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
       getSnapshot: () => window,
       subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
       push: (entries2) => { revision += 1; window = makeWindow(entries2, revision); for (const listener of Array.from(listeners)) listener(); },
+      setHasMore: (flag) => { window = { ...window, hasMore: flag === true }; for (const listener of Array.from(listeners)) listener(); },
     };
   };
   const leadEntries = [
@@ -1765,6 +1766,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
   // The composer's only public send channel is the retained reference's own
   // SessionFace.prompt(content, mode) (contract/session.d.ts ISession.prompt).
   const promptCalls = [];
+  const loadOlderCalls = [];
   // uiWorkspace.openSession targets recorded by the injected stub (drill-down).
   const openedTargets = [];
   const makeReference = (id) => {
@@ -1780,6 +1782,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
           eventSource: { getSnapshot: () => sources[id].getSnapshot(), subscribe: () => () => {} },
           session: {
             prompt: (content, mode) => { promptCalls.push({ id, content, mode }); return Promise.resolve({ ok: true, value: { accepted: true } }); },
+            loadOlder: () => { loadOlderCalls.push(id); return Promise.resolve({ ok: true }); },
           },
         };
       },
@@ -1864,12 +1867,13 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
   const groupPanel = (overrides) => {
     const raw = client.CabinetPanel({
 
-    sessionId: 'lead-session',
+    sessionId: overrides && typeof overrides.sessionId === 'string' ? overrides.sessionId : 'lead-session',
     useSession: (select) => select({}),
-    useSessions: (select) => select({ projectionsBySession: { 'lead-session': { values: { agentTeam: (overrides && overrides.team) || groupTeam } } } }),
+    useSessions: (select) => select({ projectionsBySession: { 'lead-session': { values: { agentTeam: (overrides && overrides.team) || groupTeam } }, '': { values: { agentTeam: (overrides && overrides.team) || groupTeam } } } }),
     useSessionStatus: (select) => select(new Map()),
     t: (key) => ((overrides && overrides.dictionary) || client.zh)[key] || key,
       activeTab: overrides && typeof overrides.activeTab === 'string' ? overrides.activeTab : groupTab,
+    parentSessionIdHint: overrides && typeof overrides.parentSessionIdHint === 'string' ? overrides.parentSessionIdHint : undefined,
     });
     const tree = elements(raw);
     return tree;
@@ -2897,6 +2901,117 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-toolbar').length, 1, 'the timeline toolbar renders');
     assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-search').length, 1, 'the lane search input renders');
     assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-load-older').length + nodesOf(tlView.tree, 'data-cabinet-timeline-all-loaded').length, 1, 'the load-older state is explicit, never silent');
+    // ── task-108 复审回归1：翻页回调生命周期（入口/活绑定/await 后三道闸、切首辅清空、released 拒绝）──
+    sources['lead-session'].setHasMore(true);
+    const pagerView = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const pagerButton = nodesOf(pagerView.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(pagerButton, 'hasMore 的 lead 记录渲染「可加载更早」按钮');
+    const groupState = groupSlots.map((slot) => slot && slot.current)
+      .find((candidate) => candidate && candidate.records && typeof candidate.records.get === 'function' && candidate.views && typeof candidate.views.get === 'function');
+    if (!groupState) console.error('SLOTDIG ' + JSON.stringify(groupSlots.map((slot) => { const c = slot && slot.current; return c && typeof c === 'object' ? Object.keys(c).slice(0, 10).join(',') + (c.records && typeof c.records.get === 'function' ? '|maplike' : '') : String(c); })));
+    assert.ok(groupState, '组状态可从持久 ref 槽读取');
+    const oldAction = groupState.loadOlder;
+    assert.equal(typeof oldAction, 'function', '时间线就绪后 state.loadOlder 已挂上回调');
+    const pageBefore = loadOlderCalls.length;
+    pagerButton.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(loadOlderCalls.length > pageBefore, '未释放时点击「可加载更早」真的调 session.loadOlder，got ' + JSON.stringify(loadOlderCalls));
+    groupRender({ activeTab: 'timeline', team: tlTeam, parentSessionIdHint: 'm-works' });
+    assert.equal(groupState.loadOlder ?? null, null, '切首辅后旧回调从 state.loadOlder 清空');
+    const rejectBefore = loadOlderCalls.length;
+    await oldAction();
+    assert.equal(loadOlderCalls.length, rejectBefore, 'released 引用再发起翻页被拒，不触 session.loadOlder');
+    sources['lead-session'].setHasMore(false);
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // ── task-108 复审回归2：委派按 (from,to)+origin 配对去重（3.2s 跨桶合并、同 origin 不并、异目标不并）──
+    sources['m-quiet'] = makeSource([durable('assistant/message', 1, 6000, { message: { role: 'assistant', content: [{ type: 'text', text: '静' }] } })]);
+    const leadWindow = sources['lead-session'].getSnapshot().entries;
+    sources['lead-session'].push(leadWindow.concat([
+      durable('subagent/catalog', 7, 10000, { childId: 'm-works', childCreatedAt: 10000, label: 'works-a' }),
+      durable('team/member', 8, 13200, { member: { id: 'm-works', name: 'works' } }),
+      durable('team/member', 9, 14000, { member: { id: 'lead-session', name: 'lead' } }),
+      durable('team/member', 10, 15000, { member: { id: 'lead-session', name: 'lead' } }),
+      durable('subagent/catalog', 11, 17000, { childId: 'm-works', childCreatedAt: 17000, label: 'works-b' }),
+      durable('team/member', 12, 17200, { member: { id: 'lead-session', name: 'lead' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const dedupSettled = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const delegationSquares = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-event-kind')
+      .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'delegation');
+    const toWorks = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works');
+    const toLead = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'lead-session');
+    assert.equal(toWorks.length, 3, '① catalog+roster 相隔 3.2s 配成一条、③ 异目标 works 臂保留（lead→works 共3条），got ' + toWorks.length);
+    assert.equal(toLead.length, 3, '② 同 origin 两次独立委派都保留、③ lead 臂保留（lead→lead 共3条），got ' + toLead.length);
+    assert.equal(delegationSquares.length, 6, '双泳道对称计数：两泳道各 3、总 6，got ' + delegationSquares.length);
+
+    // ── task-108 复审回归3：搜索前后同色（allLanes 稳定下标），普通成员不变首辅蓝 ──
+    const laneIds3 = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
+    assert.deepEqual(laneIds3, ['lead-session', 'm-works', 'm-quiet'], '三成员泳道齐渲染，got ' + JSON.stringify(laneIds3));
+    const ringOfLane = (tree, laneId) => {
+      const lane = nodesOf(tree, 'data-cabinet-timeline-lane').find((node) => node.props['data-cabinet-timeline-lane'] === laneId);
+      if (!lane) return undefined;
+      const avatar = findNodes([lane], (node) => (typeof node.type === 'function' && node.type.name === 'Avatar' && typeof node.props?.ring === 'string')
+        || (node.type === 'img' && typeof node.props?.style?.boxShadow === 'string' && node.props.style.boxShadow.includes('hsl(')))[0];
+      if (!avatar) return undefined;
+      return typeof avatar.props.ring === 'string' ? avatar.props.ring : avatar.props.style.boxShadow.replace('0 0 0 2px ', '');
+    };
+    const leadRing0 = ringOfLane(dedupSettled.tree, 'lead-session');
+    const worksRing0 = ringOfLane(dedupSettled.tree, 'm-works');
+    const quietRing0 = ringOfLane(dedupSettled.tree, 'm-quiet');
+    assert.equal(leadRing0, 'hsl(217 91% 60%)', '首辅固定蓝，got ' + leadRing0);
+    assert.equal(worksRing0, 'hsl(138 58% 52%)', '搜索前 works 成员色，got ' + worksRing0);
+    assert.ok(typeof quietRing0 === 'string' && quietRing0.indexOf('hsl(') === 0, '三成员各有色值，quiet got ' + quietRing0);
+    const searchInput = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-search')[0];
+    assert.ok(searchInput, '时间线搜索框在位');
+    searchInput.props.onInput({ target: { value: 'works' } });
+    const colorFiltered = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const worksRing1 = ringOfLane(colorFiltered.tree, 'm-works');
+    assert.equal(worksRing1, worksRing0, '搜索后同一成员颜色不变，got ' + worksRing1 + ' vs ' + worksRing0);
+    assert.notEqual(worksRing1, 'hsl(217 91% 60%)', '普通成员搜索后不得变成首辅蓝，got ' + worksRing1);
+    const hitNode = nodesOf(colorFiltered.tree, 'data-cabinet-timeline-hit')[0];
+    assert.ok(hitNode && flatText(hitNode).includes('1/3'), '命中计数按 allLanes 总数口径显示 1/3，got ' + (hitNode ? flatText(hitNode) : 'missing'));
+    nodesOf(colorFiltered.tree, 'data-cabinet-timeline-search')[0].props.onInput({ target: { value: '' } });
+    sources['lead-session'].push(leadWindow);
+    // ── task-110 a①：lead 未绑定（sessionId 为空）→ lead 不入列，works 排在 allLanes
+    // 首位不得被染成首辅蓝；lead 身份存在但排后的乱序由 colorIndexOf 的 id 判定分支
+    // 保证（默认会话另断言 lead 是首辅蓝）。字面单渲染 [works,lead] 不可构造：
+    // chatMembers 恒把 lead 先入列 ──
+    const tlTeamLeadLast = { ...tlTeam, members: [
+      { id: 'm-works', name: 'works', role: 'mate', phase: 'active' },
+      { id: 'm-quiet', name: 'quiet', role: 'mate', phase: 'active' },
+      { id: 'lead-session', name: 'lead', role: 'mate', phase: 'active' }
+    ] };
+    groupRender({ activeTab: 'timeline', team: tlTeamLeadLast, sessionId: '' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const leadLastView = groupRender({ activeTab: 'timeline', team: tlTeamLeadLast, sessionId: '' });
+    const leadLastIds = nodesOf(leadLastView.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
+    assert.deepEqual(leadLastIds, ['m-works', 'm-quiet', 'lead-session'], 'lead 不在首位：works 排在 lead 前，got ' + JSON.stringify(leadLastIds));
+    const leadLastWorksRing = ringOfLane(leadLastView.tree, 'm-works');
+    assert.notEqual(leadLastWorksRing, 'hsl(217 91% 60%)', 'lead 不在首位时 works 不得是首辅蓝，got ' + leadLastWorksRing);
+    assert.equal(leadLastWorksRing, worksRing0, 'lead 不在首位时 works 仍是家族色，got ' + leadLastWorksRing);
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const leadDefaultView = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const leadDefaultRing = ringOfLane(leadDefaultView.tree, 'lead-session');
+    assert.equal(leadDefaultRing, 'hsl(217 91% 60%)', 'lead 是首辅蓝（默认会话），got ' + leadDefaultRing);
+
+    // ── task-110 a②：搜索只剩 works 时仍是它原来的色 ──
+    const a2Input = nodesOf(leadDefaultView.tree, 'data-cabinet-timeline-search')[0];
+    assert.ok(a2Input, 'a② 搜索框在位');
+    a2Input.props.onInput({ target: { value: 'works' } });
+    const a2View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const a2Ring = ringOfLane(a2View.tree, 'm-works');
+    assert.equal(a2Ring, worksRing0, '搜索只剩 works 时仍是原色，got ' + a2Ring + ' vs ' + worksRing0);
+    assert.notEqual(a2Ring, 'hsl(217 91% 60%)', '搜索只剩 works 不得变首辅蓝，got ' + a2Ring);
+    nodesOf(a2View.tree, 'data-cabinet-timeline-search')[0].props.onInput({ target: { value: '' } });
+
+
     // 收尾：恢复默认名册。
     groupRender({ activeTab: 'roster', team: tlTeam });
     // 段尾契约：交还 persistentRefs=null，并清空本块写下的群聊布局残留槽——
