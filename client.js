@@ -4448,7 +4448,7 @@ window.__ModuleLoader__.load({
 						return;
 					}
 					clearError(id);
-					const record = { reference, released: false, ready: false, unsubscribe: null };
+					const record = { reference, released: false, ready: false, unsubscribe: null, pendingOlder: false };
 					state.records.set(id, record);
 					const source = () => {
 						try {
@@ -4506,20 +4506,31 @@ window.__ModuleLoader__.load({
 							const loadOlderOnce = async () => {
 								// 生命周期三道闸：入口判 released/abort；调用前判绑定仍是活的同源会话；await 后再判一次。
 								if (record.released || abort.signal.aborted) return;
-								const before = later.getSnapshot();
+								if (record.pendingOlder === true) return; // F4：请求飞行中，二次点击直接忽略
+								let live = null;
+								try { live = reference.binding; } catch (error) { return; }
+								const liveSession = live && live.session;
+								const liveSource = live && live.eventSource; // F8：调用时从当前 binding 同时取 session 与 eventSource
+								const liveId = live && typeof live.sessionId === 'string' ? live.sessionId : null;
+								if (record.released || abort.signal.aborted || liveSession === null || liveSession === undefined || liveSource === null || liveSource === undefined) return;
+								if (!(liveSession === session || (boundSessionId !== null && liveId === boundSessionId))) return;
+								const before = typeof liveSource.getSnapshot === 'function' ? liveSource.getSnapshot() : null;
 								if (!before || before.hasMore !== true) return;
 								const count = Array.isArray(before.entries) ? before.entries.length : 0;
-								let live = null;
-								try { live = reference.binding; } catch (error) { live = null; }
-								const liveSession = live && live.session;
-								const liveId = live && typeof live.sessionId === 'string' ? live.sessionId : null;
-								if (record.released || abort.signal.aborted || liveSession === null || liveSession === undefined) return;
-								if (!(liveSession === session || (boundSessionId !== null && liveId === boundSessionId))) return;
-								try { await session.loadOlder(); } catch (error) { return; }
-								if (record.released || abort.signal.aborted) return;
-								const after = later.getSnapshot();
-								if (!after || !Array.isArray(after.entries) || after.entries.length <= count) return;
-								sync();
+								record.pendingOlder = true;
+								try {
+									try { await liveSession.loadOlder(); } catch (error) { return; }
+									if (record.released || abort.signal.aborted) return;
+									let again = null;
+									try { again = reference.binding; } catch (error) { return; } // F8：await 后复核绑定
+									if (!(again === live || (boundSessionId !== null && typeof again.sessionId === 'string' && again.sessionId === boundSessionId))) return;
+									const afterSource = again && again.eventSource;
+									const after = afterSource && typeof afterSource.getSnapshot === 'function' ? afterSource.getSnapshot() : null;
+									if (!after || !Array.isArray(after.entries) || after.entries.length <= count) return;
+									sync();
+								} finally {
+									record.pendingOlder = false; // F4：settle 后清空
+								}
 							};
 							loadOlderOnce.__record = record;
 							if (id === leadSessionId) state.loadOlder = loadOlderOnce;
@@ -5781,15 +5792,14 @@ return {
 			// 不新建 RPC、不新订阅；事件 = 带真实时间戳的行（error/pending 行 time 为 0，
 			// 不算事件，对应成员落进「安静泳道」折叠）。右栏 <420px 时横向滚动。
 			if (activeTab === 'timeline') {
-				const authorOf = (row) => (row !== null && row !== undefined && row.member !== null && row.member !== undefined && typeof row.member.id === 'string' && row.member.id !== '' ? row.member.id : (typeof row.memberName === 'string' ? row.memberName : ''));
 				// 发送方：消息源里的会话 id 优先，其次按发送方名字对名册。对不上就空。
 				const senderOf = (row) => {
 					if (typeof row.from === 'string' && row.from !== '') {
-						const byId = lanes.find((member) => member && (member.id === row.from || (member.id.length > 8 && member.id.endsWith(row.from))));
+						const byId = allLanes.find((member) => member && (member.id === row.from || (member.id.length > 8 && member.id.endsWith(row.from))));
 						if (byId !== undefined) return byId.id;
 					}
 					if (typeof row.fromName === 'string' && row.fromName !== '') {
-						const byName = lanes.find((member) => member && (member.name === row.fromName || member.id === row.fromName));
+						const byName = allLanes.find((member) => member && (member.name === row.fromName || member.id === row.fromName));
 						if (byName !== undefined) return byName.id;
 					}
 					return '';
@@ -5824,6 +5834,13 @@ return {
 					timelineState.anchor = next;
 					bump();
 				};
+				// F5：最早/最新点击直接滚已存节点——只改 scrollAnchor 时 ref 回调会因
+				// 节点与 barCount 未变而提前 return，视图不动。
+				const scrollTimelineTo = (anchor) => {
+					const node = panelRef._timelineNode;
+					if (node === undefined || node === null) return;
+					node.scrollLeft = anchor === 'earliest' ? 0 : node.scrollWidth;
+				};
 				const searchKey = String(laneQuery).trim().toLowerCase();
 				const queryMatches = (member) => searchKey === ''
 					|| String(member.name || '').toLowerCase().includes(searchKey)
@@ -5840,53 +5857,87 @@ return {
 					const action = group !== null && typeof group === 'object' && group.state && typeof group.state.loadOlder === 'function' ? group.state.loadOlder : null;
 					if (action !== null) Promise.resolve(action()).catch(() => {});
 				};
-				// 方块画在收件人那条泳道上：行归属的会话就是收件人。
-				const laneHasWork = (member) => eventsOf(member).length > 0 || spansOf(member.id).length > 0;
-				const eventsOf = (member) => groupRows.filter((row) => authorOf(row) === member.id && typeof row.time === 'number' && row.time > 0);
+				// 泳道归属（F1）：收件人收到的脉冲 > 0，或作为可见边的发送方，或任务跨度 > 0。
+				// 不再用 groupRows（聊天行）判定：只有委派/投递没有聊天行的收件人要出泳道，
+				// 只有普通聊天的成员不再占一条空泳道；泳道事件计数改用收件人脉冲数。
+				const laneHasWork = (member) => (receivedCounts.get(member.id) || 0) > 0
+					|| pulse.some((item) => item.from === member.id && item.edge === true && laneIds.has(item.from) && laneIds.has(item.to))
+					|| spansOf(member.id).length > 0;
 				const timed = groupRows.filter((row) => row.kind !== 'error' && typeof row.time === 'number' && row.time > 0);
 				// 任务板只有当前状态。起止时间从首辅日志的 team/task 快照取：
 				// 第一次 in_progress 是开工，第一次 completed 是收工；还在做的收到现在。
-				const taskHistory = [];
+				// F7：任务史按「lead 会话 + 快照对象」缓存（panelRef._taskCache）——每帧重扫
+				// 几万行快照并排序、chip 过滤 findIndex 成平方、spansOf 每成员再扫一遍，现在
+				// 首启一次建模（history/firstStarts/spansBy）后复用。
+				let snapshot;
+				let cacheSessionId; // F7 缓存键：与 snapshot 同源捕获，records 缺席时不求值（vm 切片契约）
 				try {
 					const leadRecord = group.state && group.state.records ? group.state.records.get(leadSessionId) : undefined;
 					const channel = leadRecord && leadRecord.reference && leadRecord.reference.binding ? leadRecord.reference.binding.eventSource : undefined;
-					const snapshot = channel && typeof channel.getSnapshot === 'function' ? channel.getSnapshot() : undefined;
-					for (const entry of snapshot && Array.isArray(snapshot.entries) ? snapshot.entries : []) {
-						const event = entry && entry.event;
-						if (!event || event.type !== 'team/task' || typeof event.time !== 'number') continue;
-						const task = event.data && event.data.task;
-						if (!task || typeof task.id !== 'string' || task.id === '') continue;
-						taskHistory.push({ id: task.id, status: task.status, ownerId: typeof task.ownerId === 'string' ? task.ownerId : '', time: event.time, subject: typeof task.subject === 'string' ? task.subject : '' });
-					}
-				} catch (error) { taskHistory.length = 0; }
-				taskHistory.sort((left, right) => left.time - right.time);
-				const spansOf = (memberId) => {
-					const spans = [];
-					const open = new Map();
-					const close = (id, time) => {
-						const span = open.get(id);
+					snapshot = channel && typeof channel.getSnapshot === 'function' ? channel.getSnapshot() : undefined;
+					cacheSessionId = leadSessionId;
+				} catch (error) { snapshot = undefined; }
+				const buildTaskModel = (snap) => {
+					const history = [];
+					try {
+						for (const entry of snap && Array.isArray(snap.entries) ? snap.entries : []) {
+							const event = entry && entry.event;
+							if (!event || event.type !== 'team/task' || typeof event.time !== 'number') continue;
+							const task = event.data && event.data.task;
+							if (!task || typeof task.id !== 'string' || task.id === '') continue;
+							history.push({ id: task.id, status: task.status, ownerId: typeof task.ownerId === 'string' ? task.ownerId : '', time: event.time, subject: typeof task.subject === 'string' ? task.subject : '' });
+						}
+					} catch (error) { history.length = 0; }
+					history.sort((left, right) => left.time - right.time);
+					const firstStarts = [];
+					const seen = new Set();
+					const openByOwner = new Map();
+					const spansBy = new Map();
+					const closeFor = (owner, id, time) => {
+						const open = openByOwner.get(owner);
+						const span = open === undefined ? undefined : open.get(id);
 						if (span === undefined || time < span.start) return;
 						span.end = time;
 						span.open = false;
-						spans.push(span);
 						open.delete(id);
 					};
-					for (const item of taskHistory) {
-						if (item.status === 'in_progress' && item.ownerId === memberId) {
+					for (const item of history) {
+						if (item.status === 'in_progress') {
+							if (!seen.has(item.id)) { seen.add(item.id); firstStarts.push(item); }
+							for (const owner of Array.from(openByOwner.keys())) if (owner !== item.ownerId) closeFor(owner, item.id, item.time);
+							let open = openByOwner.get(item.ownerId);
+							if (open === undefined) { open = new Map(); openByOwner.set(item.ownerId, open); }
 							const span = open.get(item.id);
-							if (span === undefined) open.set(item.id, { id: item.id, subject: item.subject, start: item.time, end: 0, open: true });
-							else if (item.subject !== '') span.subject = item.subject;
+							if (span === undefined) {
+								const fresh = { id: item.id, subject: item.subject, start: item.time, end: 0, open: true };
+								open.set(item.id, fresh);
+								let bucket = spansBy.get(item.ownerId);
+								if (bucket === undefined) { bucket = []; spansBy.set(item.ownerId, bucket); }
+								bucket.push(fresh);
+							} else if (item.subject !== '') span.subject = item.subject;
 							continue;
 						}
-						if (!open.has(item.id)) continue;
-						if (item.subject !== '') open.get(item.id).subject = item.subject;
-						if (item.status !== 'in_progress' || item.ownerId !== memberId) close(item.id, item.time);
+						for (const owner of Array.from(openByOwner.keys())) {
+							const open = openByOwner.get(owner);
+							const span = open.get(item.id);
+							if (span === undefined) continue;
+							if (item.subject !== '') span.subject = item.subject;
+							closeFor(owner, item.id, item.time);
+						}
 					}
-					const now = Date.now();
-					for (const span of open.values()) {
-						span.end = now;
-						spans.push(span);
-					}
+					return { history, firstStarts, spansBy };
+				};
+				const taskCache = panelRef._taskCache;
+				const taskModel = taskCache !== undefined && taskCache.sessionId === cacheSessionId && taskCache.snapshot === snapshot
+					? taskCache.model
+					: (panelRef._taskCache = { sessionId: cacheSessionId, snapshot, model: buildTaskModel(snapshot) }).model;
+				const taskHistory = taskModel.history;
+				// F6：同槽 chip 纵向堆叠的层计数（每次渲染从 0 起）。
+				const chipLayers = new Map();
+				const spansOf = (memberId) => {
+					const spans = taskModel.spansBy.get(memberId);
+					if (spans === undefined) return [];
+					for (const span of spans) if (span.open === true) span.end = Date.now();
 					return spans;
 				};
 				const unresolved = lanes.map(member => ({ member, view: group.views(member.id) })).filter(({view}) => view.error !== null || view.fold === null);
@@ -5909,6 +5960,7 @@ return {
 							rows.push({ from: senderOf(row), to: member.id, time: row.time, seq: row.seq, kind: 'settled', text: row.text, edge: false });
 							continue;
 						}
+						if (row.pulse !== true) continue; // F9：折叠已按来源分类标 pulse，普通输入仅 senderName 命中不算 relay
 						const from = senderOf(row);
 						if (from === '') continue;
 						rows.push({ from, to: member.id, time: row.time, seq: row.seq, kind: 'relay', text: row.text, edge: true });
@@ -5920,21 +5972,25 @@ return {
 				// 都重走几万行折叠行会把主线程拖死，这里只在成员窗口真变时才算一次。
 				// 按 fold 对象引用比较而不调模块级令牌函数：
 				// 时间线片段化加载时该函数不在作用域；引用一致即缓存有效。
-				const pulseFolds = lanes.map((member) => group.views(member.id).fold);
+				// F2/F3：脉冲一律从 allLanes 收集并按 allLanes 的 fold 引用缓存；搜索只
+				// 作用于渲染（方块看 to 是否可见、连线看两端是否可见），入向事件不被搜索吞掉。
+				const pulseFolds = allLanes.map((member) => group.views(member.id).fold);
 				let pulseCache = panelRef._pulseCache;
 				const cacheFresh = pulseCache !== undefined && Array.isArray(pulseCache.folds)
 					&& pulseCache.folds.length === pulseFolds.length
 					&& pulseCache.folds.every((fold, index) => fold === pulseFolds[index]);
 				if (!cacheFresh) {
 					const rawPulse = [];
-					for (const member of lanes) for (const item of pulseOf(member)) rawPulse.push(item);
+					for (const member of allLanes) for (const item of pulseOf(member)) rawPulse.push(item);
 					rawPulse.sort((left, right) => left.time - right.time || left.seq - right.seq);
 					// 一次委派同时产生 catalog 与 member 两条事件（相隔可达数秒）：
-					// 只有同一 from→to、origin 不同、距锚点 ≤5s 的两条才配成一条；
+					// 只有同一 from→to、origin 不同、距锚点在窗口内的两条才配成一条；
 					// 配对即重置锚点，同 origin 连续与不同目标永不合并。
 					// 启发式上限（PR45 收口注记）：事件本身没有 delegation id 可锚——同一 (from,to)
-					// 的两次独立委派若恰好一条来自 catalog、一条来自 roster 且相隔 ≤5s，会被当成
+					// 的两次独立委派若恰好一条来自 catalog、一条来自 roster 且落在窗口内，会被当成
 					// 同一次合并；这是按 origin 配对的已知上限，根治需事件携带 delegation id。
+					// F9'：窗口按 PR 口径统一为 3 秒具名常量（测试钉 2999 合并 / 3001 不合并）。
+					const DELEGATION_PAIR_WINDOW_MS = 3000;
 					const pairAnchor = new Map();
 					const kept = [];
 					for (const item of rawPulse) {
@@ -5942,7 +5998,7 @@ return {
 							const key = item.from + '>' + item.to;
 							const origin = typeof item.origin === 'string' ? item.origin : '';
 							const anchor = pairAnchor.get(key);
-							if (anchor !== undefined && origin !== '' && anchor.origin !== '' && anchor.origin !== origin && item.time - anchor.time <= 5000) {
+							if (anchor !== undefined && origin !== '' && anchor.origin !== '' && anchor.origin !== origin && item.time - anchor.time <= DELEGATION_PAIR_WINDOW_MS) {
 								pairAnchor.delete(key);
 								continue;
 							}
@@ -5954,6 +6010,9 @@ return {
 					panelRef._pulseCache = pulseCache;
 				}
 				const pulse = pulseCache.pulse;
+				// 收件人脉冲计数（F1）：泳道事件数按收件人口径，一次遍历建好。
+				const receivedCounts = new Map();
+				for (const item of pulse) receivedCounts.set(item.to, (receivedCounts.get(item.to) || 0) + 1);
 				const sequence = pulse.map((item) => ({ time: item.time, seq: item.seq }));
 				const slotOf = new Map();
 				pulse.forEach((item, index) => slotOf.set(item.time + '#' + item.seq + '#' + item.kind + '#' + item.from + '#' + item.to, index));
@@ -6037,7 +6096,7 @@ return {
 				let laneCursorY = 0;
 				const laneNodes = lanes.filter(laneHasWork).map((member) => {
 					const laneIndex = colorIndexOf(member.id);
-					const rows = eventsOf(member);
+					const received = receivedCounts.get(member.id) || 0;
 					const hue = hueOf(laneIndex);
 					// 事件方块（P0-3）按 kind 语义色，与 hueOf 任务条家族色分层。
 					const eventSquares = squaresByLane.get(member.id) || [];
@@ -6109,8 +6168,8 @@ return {
 								h('span', {
 									key: 'stats',
 									style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-									title: (usage ? tt('usage.tokens') + ' ' + (formatTokenCount(usage.tokens) ?? tt('usage.none')) + ' · ' : '') + taskCount + ' 个任务 · ' + rows.length + ' 个事件'
-								}, (usage ? (formatTokenCount(usage.tokens) ?? tt('usage.none')) + ' · ' : '') + taskCount + ' 个任务 · ' + rows.length + ' 个事件')
+									title: (usage ? tt('usage.tokens') + ' ' + (formatTokenCount(usage.tokens) ?? tt('usage.none')) + ' · ' : '') + taskCount + ' 个任务 · ' + received + ' 个事件'
+								}, (usage ? (formatTokenCount(usage.tokens) ?? tt('usage.none')) + ' · ' : '') + taskCount + ' 个任务 · ' + received + ' 个事件')
 							])
 						]),
 						h('div', {
@@ -6151,15 +6210,25 @@ return {
 						])
 					]);
 				});
+				// F6：任务轨高度随同槽层数增长（单层 2+24=26 与旧版一致），chip 不溢出轨道。
+				const chipSlotRows = new Map();
+				for (const item of taskModel.firstStarts) {
+					const chipAt = Math.round(xOfIndex(indexOfTime(item.time)) - 15);
+					chipSlotRows.set(chipAt, (chipSlotRows.get(chipAt) || 0) + 1);
+				}
+				let chipTrackLayers = 1;
+				for (const rows of chipSlotRows.values()) if (rows > chipTrackLayers) chipTrackLayers = rows;
+				const chipTrackHeight = 2 + chipTrackLayers * 24;
 				body.push(h('div', {
 					key: 'timeline',
 					'data-cabinet-timeline': '1',
 					'data-cabinet-timeline-tasks': String(taskHistory.length),
 					ref: (node) => {
 						if (!node) return;
-						if (panelRef._timelineNode === node && panelRef._timelinePinned === barCount) return;
+						if (panelRef._timelineNode === node && panelRef._timelinePinned === barCount && panelRef._timelineAxis === axisWidth) return;
 						panelRef._timelineNode = node;
 						panelRef._timelinePinned = barCount;
+						panelRef._timelineAxis = axisWidth;
 						// 最早/最新（P1-2）：挂载默认钉最右（最新），用户点了「最早」
 						// 就钉最左；此后 barCount 变化沿用当前锚点，不再强制回最右。
 						node.scrollLeft = scrollAnchor === 'earliest' ? 0 : node.scrollWidth;
@@ -6193,7 +6262,7 @@ return {
 							type: 'button',
 							'data-cabinet-timeline-earliest': '1',
 							'aria-pressed': scrollAnchor === 'earliest' ? 'true' : 'false',
-							onClick: () => setScrollAnchor('earliest'),
+							onClick: () => { setScrollAnchor('earliest'); scrollTimelineTo('earliest'); },
 							style: { fontSize: 10.5, lineHeight: '16px', padding: '1px 7px', borderRadius: 6, flex: 'none', cursor: 'pointer', border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.35))', background: scrollAnchor === 'earliest' ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.18))' : 'transparent', color: INK2 }
 						}, '最早'),
 						h('button', {
@@ -6201,7 +6270,7 @@ return {
 							type: 'button',
 							'data-cabinet-timeline-latest': '1',
 							'aria-pressed': scrollAnchor === 'latest' ? 'true' : 'false',
-							onClick: () => setScrollAnchor('latest'),
+							onClick: () => { setScrollAnchor('latest'); scrollTimelineTo('latest'); },
 							style: { fontSize: 10.5, lineHeight: '16px', padding: '1px 7px', borderRadius: 6, flex: 'none', cursor: 'pointer', border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.35))', background: scrollAnchor === 'latest' ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.18))' : 'transparent', color: INK2 }
 						}, '最新')
 					]),
@@ -6244,10 +6313,13 @@ return {
 						]),
 						// 任务编号轨：每条任务落在它开工那一刻的事件槽位上（不挤到右边），
 						// 前面带一个属主家族色的小点，左列写「团队任务」。
-						h('div', { key: 'tasks', 'data-cabinet-timeline-task-track': '1', style: { position: 'sticky', top: 16, left: 0, zIndex: 4, display: 'flex', alignItems: 'center', height: 26, marginLeft: 0, boxSizing: 'border-box', background: 'var(--dsw-alias-bg-layer-1, light-dark(#ffffff, #26292d))' } }, [
+						h('div', { key: 'tasks', 'data-cabinet-timeline-task-track': '1', style: { position: 'sticky', top: 16, left: 0, zIndex: 4, display: 'flex', alignItems: 'center', height: chipTrackHeight, marginLeft: 0, boxSizing: 'border-box', background: 'var(--dsw-alias-bg-layer-1, light-dark(#ffffff, #26292d))' } }, [
 							h('span', { key: 'cap', style: { width: 194, flex: 'none', paddingLeft: 4, fontSize: 10.5, color: INK2, position: 'sticky', left: 0, zIndex: 5, background: 'var(--dsw-alias-bg-layer-1, light-dark(#ffffff, #26292d))' } }, '团队任务'),
-							h('div', { key: 'chips', style: { position: 'relative', flex: '1 1 auto', minWidth: axisWidth, height: 26 } }, taskHistory.filter((item, index, list) => item.status === 'in_progress' && list.findIndex((candidate) => candidate.id === item.id && candidate.status === 'in_progress') === index).map((item) => {
+							h('div', { key: 'chips', style: { position: 'relative', flex: '1 1 auto', minWidth: axisWidth, height: chipTrackHeight } }, taskModel.firstStarts.map((item) => {
 							const at = Math.round(xOfIndex(indexOfTime(item.time)) - 15);
+						// F6：同槽任务纵向堆叠，每个任务 id 都可见；时间锚（left）不变。
+						const layer = chipLayers.get(at) || 0;
+						chipLayers.set(at, layer + 1);
 							const number = item.id.replace(/^task-/, '');
 							const ownerIndex = colorIndexOf(item.ownerId);
 							const ownerHue = hueOf(Math.max(0, ownerIndex));
@@ -6255,7 +6327,7 @@ return {
 								key: 'task#' + item.id,
 								'data-cabinet-timeline-task-chip': item.id,
 								title: (item.subject !== '' ? item.subject + ' · ' : '') + item.id,
-								style: { position: 'absolute', left: at + 'px', top: 2, display: 'inline-flex', alignItems: 'center', gap: 3, height: 22, padding: '0 5px', boxSizing: 'border-box', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.4))', borderRadius: 5, background: 'var(--dsw-alias-bg-layer-2, #262626)', color: 'var(--dsw-alias-label-primary, #ddd)', fontSize: 10, fontWeight: 650, lineHeight: '20px', whiteSpace: 'nowrap' }
+								style: { position: 'absolute', left: at + 'px', top: 2 + layer * 24, zIndex: 4, display: 'inline-flex', alignItems: 'center', gap: 3, height: 22, padding: '0 5px', boxSizing: 'border-box', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.4))', borderRadius: 5, background: 'var(--dsw-alias-bg-layer-2, #262626)', color: 'var(--dsw-alias-label-primary, #ddd)', fontSize: 10, fontWeight: 650, lineHeight: '20px', whiteSpace: 'nowrap' }
 							}, [
 								h('i', { key: 'd', style: { width: 5, height: 5, borderRadius: '50%', background: ownerHue, flex: 'none' } }),
 								number
