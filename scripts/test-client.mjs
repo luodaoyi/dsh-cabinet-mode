@@ -1767,6 +1767,8 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
   // SessionFace.prompt(content, mode) (contract/session.d.ts ISession.prompt).
   const promptCalls = [];
   const loadOlderCalls = [];
+  // F12/F4：可控 deferred loader——开启后 loadOlder 挂起，由测试手动 resolve。
+  const loadOlderControl = { deferred: false, pending: [] };
   // uiWorkspace.openSession targets recorded by the injected stub (drill-down).
   const openedTargets = [];
   const makeReference = (id) => {
@@ -1782,7 +1784,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
           eventSource: { getSnapshot: () => sources[id].getSnapshot(), subscribe: () => () => {} },
           session: {
             prompt: (content, mode) => { promptCalls.push({ id, content, mode }); return Promise.resolve({ ok: true, value: { accepted: true } }); },
-            loadOlder: () => { loadOlderCalls.push(id); return Promise.resolve({ ok: true }); },
+            loadOlder: () => { loadOlderCalls.push(id); if (loadOlderControl.deferred) return new Promise((resolve) => { loadOlderControl.pending.push({ id, resolve }); }); return Promise.resolve({ ok: true }); },
           },
         };
       },
@@ -2926,15 +2928,21 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     // ── task-108 复审回归2：委派按 (from,to)+origin 配对去重（3.2s 跨桶合并、同 origin 不并、异目标不并）──
-    sources['m-quiet'] = makeSource([durable('assistant/message', 1, 6000, { message: { role: 'assistant', content: [{ type: 'text', text: '静' }] } })]);
+    sources['m-quiet'] = makeSource([
+      durable('assistant/message', 1, 6000, { message: { role: 'assistant', content: [{ type: 'text', text: '静' }] } }),
+      // F1：quiet 靠自己折叠里的投递脉冲（收件人=quiet）保泳道；lead 源随后被还原，不能依赖它。
+      durable('user/message', 2, 6500, { role: 'user', content: [{ type: 'text', text: '投给静' }], source: { kind: 'agent-message', senderSessionId: 'lead-session', senderName: 'lead' } })
+    ]);
     const leadWindow = sources['lead-session'].getSnapshot().entries;
+    // F9'：去重窗口统一 3000ms。works 臂：10000(catalog)→12999(roster) 相隔 2999ms 合并
+    //（12999 并入 10000）；15000(roster)→18001(catalog) 相隔 3001ms 不合并（两条都留）。
     sources['lead-session'].push(leadWindow.concat([
       durable('subagent/catalog', 7, 10000, { childId: 'm-works', childCreatedAt: 10000, label: 'works-a' }),
-      durable('team/member', 8, 13200, { member: { id: 'm-works', name: 'works' } }),
+      durable('team/member', 8, 12999, { member: { id: 'm-works', name: 'works' } }),
       durable('team/member', 9, 14000, { member: { id: 'lead-session', name: 'lead' } }),
-      durable('team/member', 10, 15000, { member: { id: 'lead-session', name: 'lead' } }),
-      durable('subagent/catalog', 11, 17000, { childId: 'm-works', childCreatedAt: 17000, label: 'works-b' }),
-      durable('team/member', 12, 17200, { member: { id: 'lead-session', name: 'lead' } })
+      durable('team/member', 10, 15000, { member: { id: 'm-works', name: 'works' } }),
+      durable('team/member', 12, 17200, { member: { id: 'lead-session', name: 'lead' } }),
+      durable('subagent/catalog', 11, 18001, { childId: 'm-works', childCreatedAt: 18001, label: 'works-b' })
     ]));
     groupRender({ activeTab: 'timeline', team: tlTeam });
     settleReady();
@@ -2944,9 +2952,21 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
       .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'delegation');
     const toWorks = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works');
     const toLead = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'lead-session');
-    assert.equal(toWorks.length, 3, '① catalog+roster 相隔 3.2s 配成一条、③ 异目标 works 臂保留（lead→works 共3条），got ' + toWorks.length);
-    assert.equal(toLead.length, 3, '② 同 origin 两次独立委派都保留、③ lead 臂保留（lead→lead 共3条），got ' + toLead.length);
-    assert.equal(delegationSquares.length, 6, '双泳道对称计数：两泳道各 3、总 6，got ' + delegationSquares.length);
+    // works 臂：2000(fixture catalog) + 10000(catalog，2999ms 吸收 12999) + 15000(roster) + 18001(catalog，3001ms 不合并) = 4
+    assert.equal(toWorks.length, 4, 'works 臂 2999ms 合并、3001ms 不合并 → 4 条，got ' + toWorks.length);
+    // lead 臂：14000/17200 同 origin roster 两条都留 = 2
+    assert.equal(toLead.length, 2, 'lead 臂两条同 origin roster 都留 → 2 条，got ' + toLead.length);
+    assert.equal(delegationSquares.length, 6, '去重后剩余委派方块共 6 条，got ' + delegationSquares.length);
+    // 存活槽位断言：合并活口与 3001 两条各占其槽（方块 left = 21 + 32×槽位）。
+    const keptPulseTimes = [2000, 4000, 5000, 6500, 10000, 14000, 15000, 17200, 18001];
+    const slotLeft = (time) => (21 + 32 * keptPulseTimes.indexOf(time)) + 'px';
+    const squareAt = (time) => delegationSquares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === time);
+    assert.ok(squareAt(10000), '2999ms 合并的活口 10000 在场');
+    assert.equal(squareAt(10000).props.style.left, slotLeft(10000), '10000 占其槽位, got ' + squareAt(10000).props.style.left);
+    assert.equal(delegationSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 12999).length, 0, '12999 被合并，不应有方块');
+    assert.ok(squareAt(15000) && squareAt(18001), '3001ms 不合并的两条都在场');
+    assert.equal(squareAt(15000).props.style.left, slotLeft(15000), '15000 占其槽位, got ' + squareAt(15000).props.style.left);
+    assert.equal(squareAt(18001).props.style.left, slotLeft(18001), '18001 占其槽位, got ' + squareAt(18001).props.style.left);
 
     // ── task-108 复审回归3：搜索前后同色（allLanes 稳定下标），普通成员不变首辅蓝 ──
     const laneIds3 = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
@@ -2974,6 +2994,30 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     assert.notEqual(worksRing1, 'hsl(217 91% 60%)', '普通成员搜索后不得变成首辅蓝，got ' + worksRing1);
     const hitNode = nodesOf(colorFiltered.tree, 'data-cabinet-timeline-hit')[0];
     assert.ok(hitNode && flatText(hitNode).includes('1/3'), '命中计数按 allLanes 总数口径显示 1/3，got ' + (hitNode ? flatText(hitNode) : 'missing'));
+    // F2/F3：搜索只作用于渲染——works-only 下入向委派方块（lead→works）必须仍在。
+    const f3Lanes = nodesOf(colorFiltered.tree, 'data-cabinet-timeline-lane');
+    const f3WorksLane = f3Lanes.find((node) => node.props['data-cabinet-timeline-lane'] === 'm-works');
+    assert.ok(f3WorksLane, 'F3 works-only 下 works 泳道仍在');
+    const f3Inbound = findNodes([f3WorksLane], (node) => node.props?.['data-cabinet-timeline-event-kind'] === 'delegation' && node.props['data-cabinet-timeline-event-to'] === 'm-works');
+    assert.ok(f3Inbound.length >= 1, 'F3 搜索只作用于渲染：入向委派方块仍在，got ' + f3Inbound.length);
+    // F3 复核-高：搜索态下推新事件使 allLanes fold 变化 → 缓存必须重建；重建后入向
+    // 委派方块仍在（收集源退回 lanes 时此处必红）。
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('assistant/message', 40, 3400, { message: { role: 'assistant', content: [{ type: 'text', text: '缓存失效探针' }] } })
+    ]));
+    // mock 的 eventSource.subscribe 是空操作：翻一次首辅再翻回，强制 record 重建并用
+    // 含探针的新快照折叠，缓存才会真失效（否则反向验证改回 lanes 也不会红）。
+    groupRender({ activeTab: 'timeline', team: tlTeam, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f3View2 = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f3WorksLane2 = nodesOf(f3View2.tree, 'data-cabinet-timeline-lane').find((node) => node.props['data-cabinet-timeline-lane'] === 'm-works');
+    assert.ok(f3WorksLane2, 'F3 推事件后 works 泳道仍在（搜索态）');
+    const f3Inbound2 = findNodes([f3WorksLane2], (node) => node.props?.['data-cabinet-timeline-event-kind'] === 'delegation' && node.props['data-cabinet-timeline-event-to'] === 'm-works');
+    assert.ok(f3Inbound2.length >= 1, 'F3 缓存失效重建后入向委派方块仍在，got ' + f3Inbound2.length);
     nodesOf(colorFiltered.tree, 'data-cabinet-timeline-search')[0].props.onInput({ target: { value: '' } });
     sources['lead-session'].push(leadWindow);
     // ── task-110 a①：lead 未绑定（sessionId 为空）→ lead 不入列，works 排在 allLanes
@@ -3011,6 +3055,209 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     assert.notEqual(a2Ring, 'hsl(217 91% 60%)', '搜索只剩 works 不得变首辅蓝，got ' + a2Ring);
     nodesOf(a2View.tree, 'data-cabinet-timeline-search')[0].props.onInput({ target: { value: '' } });
 
+
+    // ── task-113 F13：任务 chip 起点放两脉冲之间 → 按下一脉冲的槽位定位；
+    // 同一任务更晚的 in_progress 不移动 chip（仍按首次开工） ──
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/task', 20, 5500, { task: { id: '77', subject: '槽位任务', status: 'in_progress', ownerId: 'm-works' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f13View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f13Squares = nodesOf(f13View.tree, 'data-cabinet-timeline-event-kind');
+    const sq5000 = f13Squares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === 5000);
+    const sq6500 = f13Squares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === 6500);
+    assert.ok(sq5000 && sq6500, 'F13 相邻两脉冲方块在位');
+    const chip77 = nodesOf(f13View.tree, 'data-cabinet-timeline-task-chip').find((node) => node.props['data-cabinet-timeline-task-chip'] === '77');
+    assert.ok(chip77, 'F13 任务77 有 chip');
+    const f13Expected = (parseFloat(sq6500.props.style.left) - 4) + 'px';
+    assert.equal(chip77.props.style.left, f13Expected, 'F13 起点在两脉冲之间 → 落 6500 的槽位（方块 left-4），got ' + chip77.props.style.left + ' vs ' + f13Expected);
+    const chip77Left = chip77.props.style.left;
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/task', 21, 9000, { task: { id: '77', subject: '槽位任务', status: 'in_progress', ownerId: 'm-works' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f13View2 = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const chips77 = nodesOf(f13View2.tree, 'data-cabinet-timeline-task-chip').filter((node) => node.props['data-cabinet-timeline-task-chip'] === '77');
+    assert.equal(chips77.length, 1, 'F13 同一任务只出一个 chip，got ' + chips77.length);
+    assert.equal(chips77[0].props.style.left, chip77Left, 'F13 更晚 in_progress 不移动 chip，got ' + chips77[0].props.style.left + ' vs ' + chip77Left);
+
+    // ── task-113 F1：泳道归属按「收件人脉冲 / 可见边发送方 / 任务跨度」，不用 groupRows ──
+    sources['m-spark'] = makeSource([]);
+    sources['m-chatter'] = makeSource([durable('assistant/message', 1, 26000, { message: { role: 'assistant', content: [{ type: 'text', text: '闲聊一句' }] } })]);
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/member', 22, 26500, { member: { id: 'm-spark', name: 'spark' } })
+    ]));
+    const f1Team = { members: [
+      { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'm-spark', name: 'spark', role: 'mate', phase: 'active' },
+      { id: 'm-chatter', name: 'chatter', role: 'mate', phase: 'active' }
+    ], tasks: [] };
+    groupRender({ activeTab: 'timeline', team: f1Team });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f1View = groupRender({ activeTab: 'timeline', team: f1Team });
+    const f1Lanes = nodesOf(f1View.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
+    assert.deepEqual(f1Lanes, ['lead-session', 'm-spark'], 'F1 纯聊天 chatter 不占泳道、纯脉冲收件人 spark 有泳道，got ' + JSON.stringify(f1Lanes));
+    const f1SparkLane = nodesOf(f1View.tree, 'data-cabinet-timeline-lane').find((node) => node.props['data-cabinet-timeline-lane'] === 'm-spark');
+    const f1SparkMeta = findNodes([f1SparkLane], (node) => node.props?.['data-cabinet-timeline-lane-meta'] !== undefined)[0];
+    assert.ok(flatText(f1SparkMeta).indexOf('1 个事件') !== -1, 'F1 泳道事件计数用收件人脉冲数，got: ' + JSON.stringify(flatText(f1SparkMeta)));
+
+    // ── task-113 F9：pulseOf 必须要求 row.pulse===true，普通输入仅 senderName 命中不算 relay ──
+    sources['m-works'].push(sources['m-works'].getSnapshot().entries.concat([
+      durable('user/message', 99, 27000, { role: 'user', content: [{ type: 'text', text: '伪装投递' }], source: { kind: 'user', rpcId: 'r-fake', senderName: 'lead' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f9View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f9Fake = nodesOf(f9View.tree, 'data-cabinet-timeline-event-kind').filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 27000);
+    assert.equal(f9Fake.length, 0, 'F9 senderName 命中但非 pulse 行不产 relay 方块，got ' + f9Fake.length);
+
+    // ── task-115 F5：最早/最新直接滚动已存假节点；轴宽变化时 latest 再跟随 ──
+    const f5Render = () => groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f5View0 = f5Render();
+    const f5Container = nodesOf(f5View0.tree, 'data-cabinet-timeline')[0];
+    assert.ok(f5Container && typeof f5Container.props.ref === 'function', 'F5 时间线容器带 ref 回调');
+    const f5Node = { scrollLeft: 0, scrollWidth: 1000 };
+    f5Container.props.ref(f5Node); // 模拟 React 挂载 inline ref：默认 latest 钉最右
+    assert.equal(f5Node.scrollLeft, 1000, 'F5 挂载时 latest 钉到 scrollWidth, got ' + f5Node.scrollLeft);
+    const f5Earliest = nodesOf(f5View0.tree, 'data-cabinet-timeline-earliest')[0];
+    assert.ok(f5Earliest, 'F5 最早按钮在位');
+    f5Earliest.props.onClick();
+    assert.equal(f5Node.scrollLeft, 0, 'F5 点最早直接滚到 0（不是只改 anchor）, got ' + f5Node.scrollLeft);
+    const f5View1 = f5Render();
+    const f5Latest = nodesOf(f5View1.tree, 'data-cabinet-timeline-latest')[0];
+    assert.ok(f5Latest, 'F5 最新按钮在位');
+    f5Latest.props.onClick();
+    assert.equal(f5Node.scrollLeft, 1000, 'F5 点最新滚到 scrollWidth, got ' + f5Node.scrollLeft);
+    // 轴宽变化：axisWidth 有 420 地板（16+len*32+16 ≤ 420 即 len ≤ 12 时贴地板），
+    // 补 12 条办结脉冲必过地板；node.scrollWidth 模拟变宽，重挂 ref 时 latest 再跟随。
+    const f5Settled = [];
+    for (let i = 0; i < 12; i += 1) {
+      f5Settled.push(durable('user/message', 42 + i, 31000 + i * 4000, { role: 'user', content: [{ type: 'text', text: '办结' + i }], source: { kind: 'subagent-settled', senderSessionId: 'm-works' } }));
+    }
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat(f5Settled));
+    // mock 的 eventSource.subscribe 是空操作：折叠只在 record 重建（effect 重跑 + ready）
+    // 时刷新。翻一次首辅再翻回，强制用新快照重建 fold，脉冲缓存才会真失效。
+    groupRender({ activeTab: 'timeline', team: tlTeam, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    f5Node.scrollWidth = 1200;
+    const f5View2 = f5Render();
+    const f5Container2 = nodesOf(f5View2.tree, 'data-cabinet-timeline')[0];
+    const f5AxisOf = (v) => { const inner = nodesOf(v.tree, 'data-cabinet-timeline-inner')[0]; return inner ? inner.props.style.minWidth : 0; };
+    assert.notEqual(f5AxisOf(f5View2), f5AxisOf(f5View0), 'F5 前置：推脉冲后轴宽必须变宽（否则跟随断言无意义）, ' + f5AxisOf(f5View0) + ' → ' + f5AxisOf(f5View2));
+    f5Container2.props.ref(f5Node); // React 对 inline ref 每帧重挂
+    assert.equal(f5Node.scrollLeft, 1200, 'F5 轴宽变化后 latest 再跟随到新 scrollWidth, got ' + f5Node.scrollLeft);
+
+    // ── task-115 F6：同槽两个 in_progress 任务——chip 都在、top 互不相同、轨道高度随层数增长 ──
+    // 单层口径：所有槽都只有一个 chip 时轨道必须仍是 26（防把单层公式改坏不被发现）。
+    const f6Base = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f6BaseTrack = nodesOf(f6Base.tree, 'data-cabinet-timeline-task-track')[0];
+    assert.ok(f6BaseTrack, 'F6 基线任务轨在位');
+    assert.equal(f6BaseTrack.props.style.height, 26, 'F6 单层轨道高度仍为 26, got ' + f6BaseTrack.props.style.height);
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/task', 60, 60000, { task: { id: '81', subject: '同槽任务甲', status: 'in_progress', ownerId: 'm-works' } }),
+      durable('team/task', 61, 60000, { task: { id: '82', subject: '同槽任务乙', status: 'in_progress', ownerId: 'm-quiet' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f6View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f6Chips = nodesOf(f6View.tree, 'data-cabinet-timeline-task-chip');
+    const f6Chip81 = f6Chips.find((node) => node.props['data-cabinet-timeline-task-chip'] === '81');
+    const f6Chip82 = f6Chips.find((node) => node.props['data-cabinet-timeline-task-chip'] === '82');
+    assert.ok(f6Chip81 && f6Chip82, 'F6 同槽两个任务 chip 都在');
+    assert.notEqual(f6Chip81.props.style.top, f6Chip82.props.style.top, 'F6 同槽 chip top 互不相同, got ' + f6Chip81.props.style.top + ' vs ' + f6Chip82.props.style.top);
+    const f6Track = nodesOf(f6View.tree, 'data-cabinet-timeline-task-track')[0];
+    assert.ok(f6Track, 'F6 任务轨在位');
+    assert.equal(f6Track.props.style.height, 50, 'F6 轨道高度随 2 层增长（2+2×24=50）, got ' + f6Track.props.style.height);
+
+    // ── task-113 F12/F4：deferred loader——pending 二次点击只加载一次、settle 后再点能翻页；
+    // 切首辅后迟到页不发布，新首辅仍保有翻页动作 ──
+    const f12State = () => groupSlots.map((slot) => slot && slot.current)
+      .find((candidate) => candidate && candidate.records && typeof candidate.records.get === 'function' && candidate.views && typeof candidate.views.get === 'function');
+    const f12Team = { members: [
+      { id: 'm-works', name: 'works', role: 'mate', phase: 'active' },
+      { id: 'm-quiet', name: 'quiet', role: 'mate', phase: 'active' }
+    ], tasks: [] };
+    sources['lead-session'].setHasMore(true);
+    loadOlderControl.deferred = true;
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f12View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f12Button = nodesOf(f12View.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(f12Button, 'F12 hasMore 的 lead 渲染加载按钮');
+    const f12Calls = loadOlderCalls.length;
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, f12Calls + 1, 'F12 首次点击发起一次加载，got ' + (loadOlderCalls.length - f12Calls));
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, f12Calls + 1, 'F4 pending 期间二次点击不再发起加载，got ' + (loadOlderCalls.length - f12Calls));
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('assistant/message', 30, 96000, { message: { role: 'assistant', content: [{ type: 'text', text: '第一页尾' }] } })
+    ]));
+    // makeSource.push 重建窗口会把 hasMore 归 false，重设以模拟「还有更早页」。
+    sources['lead-session'].setHasMore(true);
+    loadOlderControl.pending.shift().resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, f12Calls + 2, 'F12 settle 后再点能加载下一页，got ' + (loadOlderCalls.length - f12Calls));
+    loadOlderControl.pending.shift().resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // 迟到页：pending 中切首辅，resolve 更长的旧快照 → 旧 record 不发布。
+    const f12Live = f12State();
+    assert.ok(f12Live, 'F12 发现 group state');
+    const lateBefore = loadOlderCalls.length;
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, lateBefore + 1, 'F12 第三次翻页发起，got ' + (loadOlderCalls.length - lateBefore));
+    const oldView = f12Live.views.get('lead-session');
+    assert.ok(oldView && typeof oldView.revision === 'number', 'F12 切换前 lead-session 视图在场');
+    sources['lead-session'].setHasMore(false);
+    groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    assert.equal(f12Live.loadOlder ?? null, null, 'F12 切首辅后旧回调清空');
+    // 切首辅重建 record：lead-session 不再在队，其视图随旧 record 退役。
+    assert.equal(f12Live.views.get('lead-session'), undefined, 'F12 切首辅后旧 lead 视图退役');
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('assistant/message', 31, 97000, { message: { role: 'assistant', content: [{ type: 'text', text: '更长的旧快照' }] } })
+    ]));
+    const late = loadOlderControl.pending.shift();
+    assert.ok(late && late.id === 'lead-session', 'F12 挂起的是旧 lead 的加载，got ' + JSON.stringify(late && late.id));
+    late.resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // 迟到页若被发布，sync→foldInto 会重建 views['lead-session']；断言它保持缺席。
+    assert.equal(f12Live.views.get('lead-session'), undefined, 'F12 旧 record 不发布迟到页（视图不重建）');
+    // 新首辅仍保有翻页动作。settle 期必须让 deferred 关闭：新 lead record 的
+    // 自动补页循环若挂起，ready 续延停在 state.loadOlder 赋值之前，回调永远是空。
+    sources['m-works'].setHasMore(true);
+    loadOlderControl.deferred = false;
+    groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f12New = groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    const f12NewButton = nodesOf(f12New.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(f12NewButton, 'F12 新首辅仍有翻页按钮');
+    loadOlderControl.deferred = true;
+    const newBefore = loadOlderCalls.length;
+    f12NewButton.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, newBefore + 1, 'F12 新首辅点击真加载，got ' + (loadOlderCalls.length - newBefore));
+    loadOlderControl.pending.shift().resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    loadOlderControl.deferred = false;
+    sources['lead-session'].setHasMore(false);
+    sources['m-works'].setHasMore(false);
 
     // 收尾：恢复默认名册。
     groupRender({ activeTab: 'roster', team: tlTeam });
