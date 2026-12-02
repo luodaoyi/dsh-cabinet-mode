@@ -253,6 +253,12 @@ if (pkg) {
     if (extra.length > 0) problems.push(`unexpected keys ${extra.join(',')}`);
     if (problems.length > 0) bad('member duty prompts', problems.join('; '));
     else ok('member duty prompts: identical in both halves, one per non-Lead member, each names its office');
+    const gateProblems = [];
+    if (typeof hostMembers.dali !== 'string' || !hostMembers.dali.includes('评审内核')) gateProblems.push('dali must follow the review kernel');
+    if (typeof hostMembers.dali !== 'string' || !hostMembers.dali.includes('path:line')) gateProblems.push('dali must cite path:line');
+    if (typeof hostMembers.dali !== 'string' || !hostMembers.dali.includes('P0')) gateProblems.push('dali must default to P0');
+    if (typeof hostMembers.yushi !== 'string' || !hostMembers.yushi.includes('可提')) gateProblems.push('yushi must demand a 可提 verdict');
+    if (gateProblems.length > 0) bad('review gate in duty prompts', gateProblems.join('; '));
   }
 
   // The association office is a Ming title (通政使), and the removed instruction
@@ -359,10 +365,24 @@ if (existsSync(PATCH_PATH)) {
     ['integration budget', '≤100 次'],
     ['retry budget', '同一失败重试 ≤2 次'],
     ['budget exhaustion disclosure', '到限未完成就交「失败 / 未验证」'],
+    ['code gate', '代码交付门禁（强制）'],
+    ['semantic checklist', '《语义评审清单》'],
+    ['review kernel', '评审内核'],
+    ['P0 severity', 'P0'],
+    ['toolchain applicability', '没有该工具链'],
+    ['no fake pass', '不得以不适用冒充通过'],
+    ['no reply refusal', '不要因阻塞而拒绝回复'],
+    ['reviewer must not be author', '非作者'],
+    ['no independent reviewer fallback', '找不到独立评审'],
   ];
   const personaMissing = personaChecks.filter(([, needle]) => !patchText.includes(needle)).map(([label]) => label);
   if (personaMissing.length === 0) ok('dual-identity persona keywords');
   else bad('dual-identity persona keywords', personaMissing.join(', '));
+
+  const replicated = [];
+  if ((patchText.match(/不得以不适用冒充通过/g) || []).length < 2) replicated.push('mechanical-gate sentence must appear in both duty-7 and order-7');
+  if ((patchText.match(/若实在找不到独立评审人/g) || []).length < 2) replicated.push('reviewer-absence closure must appear in both duty-7 and order-7');
+  if (replicated.length > 0) bad('review gate replicated in both places', replicated.join('; '));
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
