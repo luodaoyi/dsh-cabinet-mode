@@ -369,10 +369,20 @@ if (existsSync(PATCH_PATH)) {
     ['semantic checklist', '《语义评审清单》'],
     ['review kernel', '评审内核'],
     ['P0 severity', 'P0'],
+    ['toolchain applicability', '没有该工具链'],
+    ['no fake pass', '不得以不适用冒充通过'],
+    ['no reply refusal', '不要因阻塞而拒绝回复'],
+    ['reviewer must not be author', '非作者'],
+    ['no independent reviewer fallback', '找不到独立评审'],
   ];
   const personaMissing = personaChecks.filter(([, needle]) => !patchText.includes(needle)).map(([label]) => label);
   if (personaMissing.length === 0) ok('dual-identity persona keywords');
   else bad('dual-identity persona keywords', personaMissing.join(', '));
+
+  const replicated = [];
+  if ((patchText.match(/不得以不适用冒充通过/g) || []).length < 2) replicated.push('mechanical-gate sentence must appear in both duty-7 and order-7');
+  if ((patchText.match(/若实在找不到独立评审人/g) || []).length < 2) replicated.push('reviewer-absence closure must appear in both duty-7 and order-7');
+  if (replicated.length > 0) bad('review gate replicated in both places', replicated.join('; '));
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
