@@ -2927,22 +2927,24 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     settleReady();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    // ── task-108 复审回归2：委派按 (from,to)+origin 配对去重（3.2s 跨桶合并、同 origin 不并、异目标不并）──
+    // ── task-108 复审回归2（task-118 改写）：委派只在共同 delegationId 时合并——
+    // 无 ID 的两条独立委派都保留；同 ID 的 catalog+roster 两条记录合成一条；不同 ID 不并 ──
     sources['m-quiet'] = makeSource([
       durable('assistant/message', 1, 6000, { message: { role: 'assistant', content: [{ type: 'text', text: '静' }] } }),
       // F1：quiet 靠自己折叠里的投递脉冲（收件人=quiet）保泳道；lead 源随后被还原，不能依赖它。
       durable('user/message', 2, 6500, { role: 'user', content: [{ type: 'text', text: '投给静' }], source: { kind: 'agent-message', senderSessionId: 'lead-session', senderName: 'lead' } })
     ]);
     const leadWindow = sources['lead-session'].getSnapshot().entries;
-    // F9'：去重窗口统一 3000ms。works 臂：10000(catalog)→12999(roster) 相隔 2999ms 合并
-    //（12999 并入 10000）；15000(roster)→18001(catalog) 相隔 3001ms 不合并（两条都留）。
+    // works 臂：10000(catalog) 与 10500(roster) 是同对会话相隔 500ms 的两条独立委派、
+    // 都无 ID → 都保留；lead 臂 14000(catalog)+14500(roster) 同 delegationId d-1 → 合成
+    // 一条；17000(d-2)/17500(d-3) 不同 ID → 不合并。
     sources['lead-session'].push(leadWindow.concat([
       durable('subagent/catalog', 7, 10000, { childId: 'm-works', childCreatedAt: 10000, label: 'works-a' }),
-      durable('team/member', 8, 12999, { member: { id: 'm-works', name: 'works' } }),
-      durable('team/member', 9, 14000, { member: { id: 'lead-session', name: 'lead' } }),
-      durable('team/member', 10, 15000, { member: { id: 'm-works', name: 'works' } }),
-      durable('team/member', 12, 17200, { member: { id: 'lead-session', name: 'lead' } }),
-      durable('subagent/catalog', 11, 18001, { childId: 'm-works', childCreatedAt: 18001, label: 'works-b' })
+      durable('team/member', 8, 10500, { member: { id: 'm-works', name: 'works' } }),
+      durable('subagent/catalog', 9, 14000, { childId: 'lead-session', childCreatedAt: 14000, label: 'lead-a', delegationId: 'd-1' }),
+      durable('team/member', 10, 14500, { member: { id: 'lead-session', name: 'lead' }, delegationId: 'd-1' }),
+      durable('team/member', 12, 17000, { member: { id: 'lead-session', name: 'lead' }, delegationId: 'd-2' }),
+      durable('subagent/catalog', 11, 17500, { childId: 'lead-session', childCreatedAt: 17500, label: 'lead-b', delegationId: 'd-3' })
     ]));
     groupRender({ activeTab: 'timeline', team: tlTeam });
     settleReady();
@@ -2952,21 +2954,23 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
       .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'delegation');
     const toWorks = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works');
     const toLead = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'lead-session');
-    // works 臂：2000(fixture catalog) + 10000(catalog，2999ms 吸收 12999) + 15000(roster) + 18001(catalog，3001ms 不合并) = 4
-    assert.equal(toWorks.length, 4, 'works 臂 2999ms 合并、3001ms 不合并 → 4 条，got ' + toWorks.length);
-    // lead 臂：14000/17200 同 origin roster 两条都留 = 2
-    assert.equal(toLead.length, 2, 'lead 臂两条同 origin roster 都留 → 2 条，got ' + toLead.length);
+    // works 臂：2000(fixture，无 ID) + 10000 + 10500（无 ID 相隔 500ms 的两条独立委派都留）= 3
+    assert.equal(toWorks.length, 3, '无 ID 的两条独立委派都保留 → works 3 条，got ' + toWorks.length);
+    // lead 臂：14000+14500 同 ID d-1 合成一条；17000(d-2)、17500(d-3) 不同 ID 各留 = 3
+    assert.equal(toLead.length, 3, '同 ID 合并、不同 ID 不并 → lead 3 条，got ' + toLead.length);
     assert.equal(delegationSquares.length, 6, '去重后剩余委派方块共 6 条，got ' + delegationSquares.length);
-    // 存活槽位断言：合并活口与 3001 两条各占其槽（方块 left = 21 + 32×槽位）。
-    const keptPulseTimes = [2000, 4000, 5000, 6500, 10000, 14000, 15000, 17200, 18001];
+    // 存活槽位断言：每条活口各占其槽（方块 left = 21 + 32×槽位）。
+    const keptPulseTimes = [2000, 4000, 5000, 6500, 10000, 10500, 14000, 17000, 17500];
     const slotLeft = (time) => (21 + 32 * keptPulseTimes.indexOf(time)) + 'px';
     const squareAt = (time) => delegationSquares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === time);
-    assert.ok(squareAt(10000), '2999ms 合并的活口 10000 在场');
+    assert.ok(squareAt(10000) && squareAt(10500), '无 ID 的两条独立委派都在场');
     assert.equal(squareAt(10000).props.style.left, slotLeft(10000), '10000 占其槽位, got ' + squareAt(10000).props.style.left);
-    assert.equal(delegationSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 12999).length, 0, '12999 被合并，不应有方块');
-    assert.ok(squareAt(15000) && squareAt(18001), '3001ms 不合并的两条都在场');
-    assert.equal(squareAt(15000).props.style.left, slotLeft(15000), '15000 占其槽位, got ' + squareAt(15000).props.style.left);
-    assert.equal(squareAt(18001).props.style.left, slotLeft(18001), '18001 占其槽位, got ' + squareAt(18001).props.style.left);
+    assert.equal(squareAt(10500).props.style.left, slotLeft(10500), '10500 占其槽位, got ' + squareAt(10500).props.style.left);
+    assert.ok(squareAt(14000), '同 delegationId 合并的活口 14000 在场');
+    assert.equal(delegationSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 14500).length, 0, '14500 与 14000 同 ID 被合并，不应有方块');
+    assert.ok(squareAt(17000) && squareAt(17500), '不同 delegationId 的两条都不合并');
+    assert.equal(squareAt(17000).props.style.left, slotLeft(17000), '17000 占其槽位, got ' + squareAt(17000).props.style.left);
+    assert.equal(squareAt(17500).props.style.left, slotLeft(17500), '17500 占其槽位, got ' + squareAt(17500).props.style.left);
 
     // ── task-108 复审回归3：搜索前后同色（allLanes 稳定下标），普通成员不变首辅蓝 ──
     const laneIds3 = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
@@ -3163,6 +3167,9 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     const f6BaseTrack = nodesOf(f6Base.tree, 'data-cabinet-timeline-task-track')[0];
     assert.ok(f6BaseTrack, 'F6 基线任务轨在位');
     assert.equal(f6BaseTrack.props.style.height, 26, 'F6 单层轨道高度仍为 26, got ' + f6BaseTrack.props.style.height);
+    const f6BaseArrows = nodesOf(f6Base.tree, 'data-cabinet-timeline-arrows')[0];
+    assert.ok(f6BaseArrows, 'F6 单层箭头层在位');
+    assert.equal(f6BaseArrows.props.style.top, 42, 'F6 单层箭头 top42, got ' + f6BaseArrows.props.style.top);
     sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
       durable('team/task', 60, 60000, { task: { id: '81', subject: '同槽任务甲', status: 'in_progress', ownerId: 'm-works' } }),
       durable('team/task', 61, 60000, { task: { id: '82', subject: '同槽任务乙', status: 'in_progress', ownerId: 'm-quiet' } })
@@ -3179,6 +3186,9 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     const f6Track = nodesOf(f6View.tree, 'data-cabinet-timeline-task-track')[0];
     assert.ok(f6Track, 'F6 任务轨在位');
     assert.equal(f6Track.props.style.height, 50, 'F6 轨道高度随 2 层增长（2+2×24=50）, got ' + f6Track.props.style.height);
+    const f6Arrows = nodesOf(f6View.tree, 'data-cabinet-timeline-arrows')[0];
+    assert.ok(f6Arrows, 'F6 两层箭头层在位');
+    assert.equal(f6Arrows.props.style.top, 66, 'F6 两层箭头 top=42+(50-26)=66, got ' + f6Arrows.props.style.top);
 
     // ── task-113 F12/F4：deferred loader——pending 二次点击只加载一次、settle 后再点能翻页；
     // 切首辅后迟到页不发布，新首辅仍保有翻页动作 ──
@@ -3256,6 +3266,46 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     loadOlderControl.pending.shift().resolve({ ok: true });
     await new Promise((resolve) => setTimeout(resolve, 0));
     loadOlderControl.deferred = false;
+    sources['lead-session'].setHasMore(false);
+    sources['m-works'].setHasMore(false);
+
+    // ── task-118①：自动补页 await 期间切首辅——旧续延不得覆盖新首辅的回调 ──
+    // A（lead-session）的自动补页挂起 → 切到没有 lead-session 的队让 B（m-works）回调
+    // 先装好 → resolve A → 断言 state.loadOlder 仍指向 B、旧视图不被复活、点击只翻 B。
+    sources['lead-session'].setHasMore(true);
+    loadOlderControl.deferred = true;
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const abPendingA = loadOlderControl.pending.find((item) => item.id === 'lead-session');
+    assert.ok(abPendingA, 'A 的自动补页已挂起（pending 里有 lead-session）');
+    groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const abLive = f12State();
+    assert.ok(abLive.loadOlder && abLive.loadOlder.__record === abLive.records.get('m-works'), 'B 的回调已装好（指向 B 的 record）');
+    // resolve A 的挂起请求：旧续延必须早退——不 sync、不装回调、不复活已退役视图。
+    loadOlderControl.deferred = false;
+    abPendingA.resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const abLive2 = f12State();
+    assert.ok(abLive2.loadOlder && abLive2.loadOlder.__record === abLive2.records.get('m-works'), 'resolve 后 state.loadOlder 仍指向 B 的 record');
+    assert.equal(abLive2.views.get('lead-session'), undefined, '旧续延不得复活已退役的 lead 视图（去闸必红）');
+    // 点击：只向 B 翻页，A 的 loadOlder 不再被调。
+    const abLeadBefore = loadOlderCalls.filter((id) => id === 'lead-session').length;
+    const abWorksBefore = loadOlderCalls.filter((id) => id === 'm-works').length;
+    sources['m-works'].setHasMore(true);
+    const abView = groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    const abButton = nodesOf(abView.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(abButton, 'B 的翻页按钮在位');
+    loadOlderControl.deferred = true;
+    abButton.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.filter((id) => id === 'm-works').length, abWorksBefore + 1, '点击向 B 的会话翻页，got ' + (loadOlderCalls.filter((id) => id === 'm-works').length - abWorksBefore));
+    assert.equal(loadOlderCalls.filter((id) => id === 'lead-session').length, abLeadBefore, 'A 的 loadOlder 不再被调，got ' + loadOlderCalls.filter((id) => id === 'lead-session').length);
+    while (loadOlderControl.pending.length) loadOlderControl.pending.shift().resolve({ ok: true });
+    loadOlderControl.deferred = false;
+    await new Promise((resolve) => setTimeout(resolve, 0));
     sources['lead-session'].setHasMore(false);
     sources['m-works'].setHasMore(false);
 
