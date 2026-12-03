@@ -2891,14 +2891,14 @@ window.__ModuleLoader__.load({
 					const child = typeof data.childId === 'string' ? data.childId : '';
 					if (child === '') continue;
 					const at = typeof data.childCreatedAt === 'number' && data.childCreatedAt > 0 ? data.childCreatedAt : event.time;
-					push({ kind: 'delegation', time: at, seq: event.seq, text: typeof data.label === 'string' ? data.label : '', tools: [], to: child, origin: 'catalog', pulse: true });
+					push({ kind: 'delegation', time: at, seq: event.seq, text: typeof data.label === 'string' ? data.label : '', tools: [], to: child, origin: 'catalog', delegationId: typeof data.delegationId === 'string' && data.delegationId !== '' ? data.delegationId : undefined, pulse: true });
 					continue;
 				}
 				if (type === 'team/member') {
 					const roster = data.member && typeof data.member === 'object' ? data.member : null;
 					const child = roster && typeof roster.id === 'string' ? roster.id : '';
 					if (child === '') continue;
-					push({ kind: 'delegation', time: event.time, seq: event.seq, text: typeof roster.name === 'string' ? roster.name : '', tools: [], to: child, origin: 'roster', pulse: true });
+					push({ kind: 'delegation', time: event.time, seq: event.seq, text: typeof roster.name === 'string' ? roster.name : '', tools: [], to: child, origin: 'roster', delegationId: typeof data.delegationId === 'string' && data.delegationId !== '' ? data.delegationId : undefined, pulse: true });
 					continue;
 				}
 				if (type === 'tool/call') {
@@ -4488,7 +4488,7 @@ window.__ModuleLoader__.load({
 							// 翻多了整页会卡住几秒。更早的按需用「加载更早」按钮一页一页拉。
 							paging = true;
 							try {
-								for (let page = 0; page < 4 && !record.released && !abort.signal.aborted; page += 1) {
+								for (let page = 0; page < 4 && !record.released && !abort.signal.aborted && state.records.get(id) === record; page += 1) {
 									const current = historyChannel.getSnapshot();
 									if (!current || current.hasMore !== true) break;
 									const before = Array.isArray(current.entries) ? current.entries.length : 0;
@@ -4496,7 +4496,10 @@ window.__ModuleLoader__.load({
 									const next = historyChannel.getSnapshot();
 									if (!next || !Array.isArray(next.entries) || next.entries.length <= before) break;
 								}
-							} finally { paging = false; }
+							 } finally { paging = false; }
+							// 复审 2026-12-02：await 期间可能已切首辅——本记录若已不是该 id 的
+							// 当前记录，旧闭包不得 sync、更不得把回调装回共用 state.loadOlder。
+							if (record.released || abort.signal.aborted || state.records.get(id) !== record) return;
 							sync();
 						}
 						// 手动翻页：hasMore 时不自动全量（本机 1.4GB/631 会话会卡死），
@@ -5953,7 +5956,7 @@ return {
 						if (typeof row.time !== 'number' || row.time <= 0) continue;
 						if (row.kind === 'delegation') {
 							const to = typeof row.to === 'string' ? row.to : '';
-							if (to !== '') rows.push({ from: member.id, to, time: row.time, seq: row.seq, kind: 'delegation', text: row.text, origin: typeof row.origin === 'string' ? row.origin : '', edge: true });
+							if (to !== '') rows.push({ from: member.id, to, time: row.time, seq: row.seq, kind: 'delegation', text: row.text, origin: typeof row.origin === 'string' ? row.origin : '', delegationId: typeof row.delegationId === 'string' && row.delegationId !== '' ? row.delegationId : undefined, edge: true });
 							continue;
 						}
 						if (row.kind === 'settled') {
@@ -5985,24 +5988,15 @@ return {
 					rawPulse.sort((left, right) => left.time - right.time || left.seq - right.seq);
 					// 一次委派同时产生 catalog 与 member 两条事件（相隔可达数秒）：
 					// 只有同一 from→to、origin 不同、距锚点在窗口内的两条才配成一条；
-					// 配对即重置锚点，同 origin 连续与不同目标永不合并。
-					// 启发式上限（PR45 收口注记）：事件本身没有 delegation id 可锚——同一 (from,to)
-					// 的两次独立委派若恰好一条来自 catalog、一条来自 roster 且落在窗口内，会被当成
-					// 同一次合并；这是按 origin 配对的已知上限，根治需事件携带 delegation id。
-					// F9'：窗口按 PR 口径统一为 3 秒具名常量（测试钉 2999 合并 / 3001 不合并）。
-					const DELEGATION_PAIR_WINDOW_MS = 3000;
-					const pairAnchor = new Map();
+					// 复审 2026-12-02：只在两条委派携带相同非空 delegationId 时合并
+					//（catalog/roster 是同一次委派的两条记录）；没有共同 ID 一律保留，
+					// 不再按 (from,to)+origin+时间窗启发式合并——窗口会误并两次独立委派。
+					const seenDelegationIds = new Set();
 					const kept = [];
 					for (const item of rawPulse) {
-						if (item.kind === 'delegation') {
-							const key = item.from + '>' + item.to;
-							const origin = typeof item.origin === 'string' ? item.origin : '';
-							const anchor = pairAnchor.get(key);
-							if (anchor !== undefined && origin !== '' && anchor.origin !== '' && anchor.origin !== origin && item.time - anchor.time <= DELEGATION_PAIR_WINDOW_MS) {
-								pairAnchor.delete(key);
-								continue;
-							}
-							pairAnchor.set(key, { time: item.time, origin });
+						if (item.kind === 'delegation' && typeof item.delegationId === 'string' && item.delegationId !== '') {
+							if (seenDelegationIds.has(item.delegationId)) continue;
+							seenDelegationIds.add(item.delegationId);
 						}
 						kept.push(item);
 					}
@@ -6340,7 +6334,7 @@ return {
 							'data-cabinet-timeline-arrows': '1',
 							width: axisWidth,
 							height: Math.max(1, laneCursorY),
-							style: { position: 'absolute', left: 194, top: 42, pointerEvents: 'none', zIndex: 3, overflow: 'visible' }
+							style: { position: 'absolute', left: 194, top: 42 + (chipTrackHeight - 26), pointerEvents: 'none', zIndex: 3, overflow: 'visible' }
 						}, [
 							...dropEdges.map((edge, index) => {
 								const fromY = laneYs.get(edge.from);
