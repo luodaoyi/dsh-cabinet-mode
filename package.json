@@ -76,7 +76,8 @@
     "market:index": "node scripts/market-index.mjs",
     "market:check": "node scripts/market-index.mjs --check",
     "market:publish": "bash scripts/publish-market-index.sh",
-    "pack:dry-run": "npm pack --dry-run"
+    "pack:dry-run": "npm pack --dry-run",
+    "test": "node scripts/test-distill.mjs && node scripts/test-client.mjs"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-plugin-market-index": "0.2.1-rc.5",
