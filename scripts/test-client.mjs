@@ -4251,3 +4251,46 @@ console.log('PASS 第七批：左列只放顶层会话（useSessions 快照过�
 console.log('PASS 第六批：左列改会话列表（无合成项、顶层 DSH 会话按 updatedAt 倒序，标题/时间/内阁群聊标记，默认选中最近更新且**有阁臣**（除 lead 外还有成员）的会话（全无阁臣时退回最近更新），点击在本页选中并切换右侧群聊、无通道也照常工作）、成员设置收成左列单入口（默认不占位，点开替换左列、关闭回列表）、点消息头/头像经既有 uiWorkspace 通道（openCabinetSession → childSessionId + continuable / 首辅 plain id）进成员完整会话，无 id 或成员失败时退化为不可点并给提示，无服务时返回 false 不抛异常');
 console.log('PASS 第五批：微信式气泡（别人左侧浅色/自己右侧 #95EC69 绿、圆角内边距、maxWidth 70%、头像 28px、气泡内 markdown 与工具折叠仍在）、时间戳与连续同人聚合（首行与 ≥5 分钟/跨天显示、同人紧凑省名）、进入即贴底（ref 挂载滚到底、贴底跟随状态 data-cabinet-groupchat-follow 随滚动切换、纯函数无定时器）、@成员派活（输入 @ 弹首辅与阁臣候选、插入可解析 @官职名 标记、目标与正文分离、投递到成员会话、无成员通道时显式降级为发首辅并保留 @标记且 UI 说明）');
 console.log('PASS 第二批：markdown 双路径（宿主 MarkdownText 可解析时用组件、seed 缺失或 require 抛错时降级自绘且不炸插件；子集标题/列表/代码块/行内代码/粗体/链接/裸文本 + 无 innerHTML + javascript:/file: 拒绝）、模型目录真实 groups 与「本机无 adapter」显式提示、当前模型读 modelSelection 投影、模型保存后生效说明与 fail-closed 风险提示（且全源无「未生效」字样）、独立内阁整页自带会话选择器（默认最近更新且有阁臣、子会话不入列、会话内记忆）、sidebar.panellist + main 注册且设置页旧 members section 已清理');
+
+// --- PR-B: 工牌编制行（bureau/汇报/写入范围）+ 团队总览（人数/运行中/失败/token/估算费用） ---
+const prbTeam = { members: [
+  { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+  { id: 'm-a', name: 'hanlin-bianxiu', role: 'mate', phase: 'active' },
+  { id: 'm-b', name: 'gongbu-shangshu', role: 'mate', phase: 'active' },
+  { id: 'm-c', name: 'dalisi-qing', role: 'mate', phase: 'failed' },
+], tasks: [{ id: 't-1', ownerName: 'hanlin-bianxiu', subject: 'S', status: 'in_progress', writeScopes: ['client.js', 'scripts/test-client.mjs', 'docs/x.md'] }] };
+const prbProjections = { 'lead-session': { values: { agentTeam: prbTeam } } };
+for (const [id, tok] of [['m-a', 1000], ['m-b', 2000], ['m-c', 3000]]) prbProjections[id] = { values: { tokenUsage: { uncachedInputTokens: tok } } };
+const prbPanel = () => client.CabinetPanel({
+  sessionId: 'lead-session',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: prbProjections }),
+  useSessionStatus: (select) => select(new Map([['m-a', { running: true }], ['m-b', { running: true }]])),
+  t: (key) => client.zh[key] || key,
+});
+const prbNodes = elements(prbPanel());
+const prbOverview = prbNodes.find((node) => node.props?.['data-cabinet-team-overview'] === '1');
+assert.ok(prbOverview, 'team overview row renders');
+const prbVal = (name) => { const n = prbNodes.find((node) => node.props && name in node.props); return n === undefined ? undefined : n.props[name]; };
+assert.equal(prbVal('data-cabinet-team-total'), '4', 'total counts lead + 3 mates');
+assert.equal(prbVal('data-cabinet-team-running'), '2', 'two mates running (lead idle)');
+assert.equal(prbVal('data-cabinet-team-failed'), '1', 'one failed mate');
+assert.equal(prbVal('data-cabinet-team-tokens'), '6000', 'team tokens sum 1000+2000+3000, lead without usage skipped');
+assert.equal(prbVal('data-cabinet-team-cost'), 'none', 'no per-bucket rates -> no amount');
+const prbOverviewJson = JSON.stringify(prbOverview);
+assert.ok(prbOverviewJson.includes('\u2014'), 'cost placeholder shows an em dash, never 0 or NaN');
+assert.ok(!prbOverviewJson.includes('$'), 'no currency amount without rates on every member');
+// 工牌：有 activeTask.writeScopes 的成员渲染前两项 + 等 N 项，title 全量。
+const prbScopeRows = prbNodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(prbScopeRows.length, 1, 'only the tasked mate carries a scopes row (no activeTask -> no row)');
+const prbScope = prbScopeRows[0];
+const prbScopeText = JSON.stringify(prbScope);
+assert.ok(prbScopeText.includes('client.js') && prbScopeText.includes('scripts/test-client.mjs'), 'first two write scopes render');
+assert.ok(prbScopeText.includes('\u7B49 1 \u9879'), 'remaining scope renders as 等 1 项');
+assert.ok(!String(prbScope.children).includes('docs/x.md'), 'the third scope stays behind 等 N 项');
+assert.equal(prbScope.props.title, 'client.js, scripts/test-client.mjs, docs/x.md', 'title carries the full scope list');
+// 汇报对象：3 个阁臣有、首辅没有；衙门复用 bureauOf 标签。
+assert.equal(prbNodes.filter((node) => node.props?.['data-cabinet-member-reports'] === '1').length, 3, 'mates report to the lead; the lead card never shows a report line');
+assert.ok(prbNodes.some((node) => typeof node.props?.['data-cabinet-member-bureau'] === 'string' && node.props['data-cabinet-member-bureau'] !== ''), 'bureau label reuses the existing bureau tag');
+assert.ok(prbNodes.some((node) => node.props?.['data-cabinet-member-roster'] === '1'), 'roster (编制) line renders');
+console.log('PASS PR-B: badge line (bureau tag reused, 3 mates report to the lead, lead card silent, writeScopes shows first two + 等 1 项 with full title, absent task renders no row) and team overview (total 4 incl. lead, running 2, failed 1, tokens 6000 from 1k/2k/3k with lead skipped, missing rates render an em dash never 0/NaN/currency)');
