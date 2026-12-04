@@ -374,6 +374,14 @@ if (existsSync(PATCH_PATH)) {
     ['no reply refusal', '不要因阻塞而拒绝回复'],
     ['reviewer must not be author', '非作者'],
     ['no independent reviewer fallback', '找不到独立评审'],
+    ['staff card sentence', '缺项不许 spawn'],
+    ['default deny policy', '默认拒绝'],
+    ['permission red lines', '权限红线'],
+    ['onboarding pack', '入职包'],
+    ['five-part task card', '五段任务卡'],
+    ['task card completeness', '缺段不许派活'],
+    ['red line refusal semantics', '不得以拒绝为由中止整个任务'],
+    ['onboarding no memory dump', '禁止把整份记忆塞进去'],
   ];
   const personaMissing = personaChecks.filter(([, needle]) => !patchText.includes(needle)).map(([label]) => label);
   if (personaMissing.length === 0) ok('dual-identity persona keywords');
