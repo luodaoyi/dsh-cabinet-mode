@@ -1,6 +1,11 @@
 /** Profile-wide settings; prompt rendering is restricted to live Cabinet agents. */
 import z from '@deepseek-ai/schemastery';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
 
 /** Prompt section carrying the configured member block (empty when unset). */
 const MEMBER_SECTION = 'cabinet:member';
@@ -167,7 +172,10 @@ const Config = z.object({
 	avatarWorks: z.any().default('').volatile(),
 	avatarDali: z.any().default('').volatile(),
 	avatarYushi: z.any().default('').volatile(),
-	associationMode: z.any().default(false).volatile()
+	associationMode: z.any().default(false).volatile(),
+	// Experience distill: { enabled, endpoint, minTurns, maxRecords }.
+	// Kept as z.any() like the other fields; normalizeDistill() validates at use time.
+	distill: z.any().default({})
 });
 
 /** Read one config field, tolerating both a live ref and a resolved value. */
@@ -441,6 +449,188 @@ async function prepareModelSessionApi(ctx) {
 	return { ...api, ownership };
 }
 
+// ── Experience distill: read-only session-event collection → compact JSON sink ──
+// Subscribes to `session/event` + `session/disposed` ONLY when enabled (disabled
+// = zero overhead, no listener). Collects turns, tool call counts, team/task
+// id+status (reserved event channel), start/end times and failure flags; never
+// calls a model. On dispose it builds a compact record and sinks it: POST to
+// `distill.endpoint` (3s hard timeout, failures warn and never throw) or appends
+// to the profile home's logs/cabinet-experience.jsonl trimmed to maxRecords
+// (best-effort; the home env var is read on the pinned sink line below).
+
+const DISTILL_DEFAULTS = { minTurns: 3, maxRecords: 200 };
+
+/** Validate raw config into a distill policy, or null when disabled. */
+function normalizeDistill(raw) {
+	if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+	if (raw.enabled !== true) return null;
+	const endpoint = typeof raw.endpoint === 'string' ? raw.endpoint.trim() : '';
+	const minTurns = Number.isFinite(raw.minTurns) && raw.minTurns >= 0 ? Math.floor(raw.minTurns) : DISTILL_DEFAULTS.minTurns;
+	const maxRecords = Number.isFinite(raw.maxRecords) && raw.maxRecords > 0 ? Math.floor(raw.maxRecords) : DISTILL_DEFAULTS.maxRecords;
+	return { enabled: true, endpoint, minTurns, maxRecords };
+}
+
+/**
+ * Fold a session's events into the compact record:
+ * { sessionId, startedAt, endedAt, turns, tools: {name: count}, tasks: [{id, status}], failed }.
+ * `turn/start` counts a turn; `tool/call` counts tool names; a failing
+ * `tool/result` (isError/error) or `turn/end` reason kind `error` sets failed;
+ * `team/task` (reserved channel — no core event emits it today) upserts tasks.
+ */
+function buildExperienceRecord(events, sessionId) {
+	const record = { sessionId, startedAt: null, endedAt: null, turns: 0, tools: {}, tasks: [], failed: false };
+	const taskAt = new Map();
+	for (const event of Array.isArray(events) ? events : []) {
+		if (event === null || typeof event !== 'object') continue;
+		if (typeof event.time === 'number') {
+			if (record.startedAt === null || event.time < record.startedAt) record.startedAt = event.time;
+			if (record.endedAt === null || event.time > record.endedAt) record.endedAt = event.time;
+		}
+		const data = event.data !== null && typeof event.data === 'object' ? event.data : {};
+		if (event.type === 'turn/start') record.turns += 1;
+		else if (event.type === 'tool/call' && typeof data.name === 'string' && data.name !== '') record.tools[data.name] = (record.tools[data.name] ?? 0) + 1;
+		else if (event.type === 'tool/result' && (data.error !== undefined || data.message?.isError === true)) record.failed = true;
+		else if (event.type === 'turn/end' && data.reason !== null && typeof data.reason === 'object' && data.reason.kind === 'error') record.failed = true;
+		else if (event.type === 'team/task' && typeof data.id === 'string' && data.id !== '') {
+			const status = typeof data.status === 'string' ? data.status : '';
+			if (taskAt.has(data.id)) record.tasks[taskAt.get(data.id)] = { id: data.id, status };
+			else { taskAt.set(data.id, record.tasks.length); record.tasks.push({ id: data.id, status }); }
+		}
+	}
+	return record;
+}
+
+/** POST JSON with a hard timeout. Resolves {ok,status?|error?}; never throws. */
+function postExperienceJson(url, body, timeoutMs) {
+	return new Promise((resolve) => {
+		let settled = false;
+		const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+		try {
+			const target = new URL(url);
+			const lib = target.protocol === 'https:' ? https : http;
+			const payload = JSON.stringify(body);
+			const req = lib.request(target, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+				timeout: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 3000
+			}, (res) => {
+				res.resume();
+				done({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode });
+			});
+			req.on('timeout', () => req.destroy(new Error('timeout')));
+			req.on('error', (error) => done({ ok: false, error: String(error?.message ?? error) }));
+			req.end(payload);
+		} catch (error) {
+			done({ ok: false, error: String(error?.message ?? error) });
+		}
+	});
+}
+
+/** Pinned sink line: the ONLY place the home env var is read. */
+function experienceFilePath() {
+	return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'logs', 'cabinet-experience.jsonl');
+}
+
+/** Append one record line, trimming the file to maxRecords. Never throws. */
+function appendExperienceJsonl(record, maxRecords) {
+	try {
+		const file = experienceFilePath();
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.appendFileSync(file, JSON.stringify(record) + '\n');
+		if (Number.isFinite(maxRecords) && maxRecords > 0) {
+			const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line !== '');
+			if (lines.length > maxRecords) fs.writeFileSync(file, lines.slice(lines.length - maxRecords).join('\n') + '\n');
+		}
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, error: String(error?.message ?? error) };
+	}
+}
+
+/**
+ * Sink one record. minTurns gates the write; endpoint mode POSTs
+ * {title, ...record} (3s), file mode appends. Always resolves {ok,...},
+ * never rejects — failures are warned and returned as {ok:false}.
+ */
+async function sinkExperience(record, policy, deps) {
+	const d = deps ?? {};
+	try {
+		if (record === null || typeof record !== 'object') return { ok: false, skipped: 'invalid-record' };
+		const minTurns = Number.isFinite(policy?.minTurns) ? policy.minTurns : DISTILL_DEFAULTS.minTurns;
+		if (!(record.turns >= minTurns)) return { ok: false, skipped: 'minTurns' };
+		const endpoint = typeof policy.endpoint === 'string' ? policy.endpoint : '';
+		if (endpoint !== '') {
+			const post = typeof d.post === 'function' ? d.post : postExperienceJson;
+			const result = await post(endpoint, { title: `${record.sessionId ?? 'session'} 会话沉淀`, ...record }, 3000);
+			if (!result?.ok && typeof d.warn === 'function') d.warn(`cabinet-distill: endpoint sink failed: ${result?.error ?? `status ${result?.status}`}`);
+			return result ?? { ok: false };
+		}
+		const append = typeof d.append === 'function' ? d.append : appendExperienceJsonl;
+		const result = append(record, Number.isFinite(policy?.maxRecords) ? policy.maxRecords : DISTILL_DEFAULTS.maxRecords);
+		if (!result?.ok && typeof d.warn === 'function') d.warn(`cabinet-distill: jsonl sink failed: ${result?.error}`);
+		return result;
+	} catch (error) {
+		if (typeof d.warn === 'function') { try { d.warn(`cabinet-distill: sink failed: ${String(error)}`); } catch { /* warn must never throw */ } }
+		return { ok: false, error: String(error?.message ?? error) };
+	}
+}
+
+/** Keep only the event types distill reads, so a long session stays cheap. */
+function slimDistillEvent(event) {
+	const type = event?.type;
+	if (type !== 'turn/start' && type !== 'turn/end' && type !== 'tool/call' && type !== 'tool/result' && type !== 'team/task') return undefined;
+	const data = event?.data !== null && typeof event?.data === 'object' ? event.data : {};
+	let slimData = {};
+	if (type === 'turn/end') slimData = { reason: { kind: data.reason?.kind } };
+	else if (type === 'tool/call') slimData = { name: data.name };
+	else if (type === 'tool/result') slimData = { error: data.error, message: { isError: data.message?.isError === true } };
+	else if (type === 'team/task') slimData = { id: data.id, status: data.status };
+	return { type, time: event?.time, data: slimData };
+}
+
+/**
+ * Mount the distill subscriptions. Disabled config → returns a noop disposer
+ * WITHOUT touching ctx.on (zero overhead when off).
+ */
+function makeExperienceDistiller({ ctx, config, warn }) {
+	const policy = normalizeDistill(readField(config, 'distill'));
+	if (policy === null) return () => {};
+	const perSession = new Map();
+	const onEvent = (session, event) => {
+		try {
+			const slim = slimDistillEvent(event);
+			if (slim === undefined) return;
+			const id = session?.id ?? '(unknown)';
+			let entry = perSession.get(id);
+			if (entry === undefined) { entry = []; perSession.set(id, entry); }
+			entry.push(slim);
+		} catch { /* collection never breaks the event stream */ }
+	};
+	const onDisposed = (session) => {
+		try {
+			const id = session?.id ?? '(unknown)';
+			const events = perSession.get(id);
+			perSession.delete(id);
+			if (events === undefined) return;
+			const record = buildExperienceRecord(events, id);
+			void Promise.resolve(sinkExperience(record, policy, { warn })).catch((error) => {
+				try { warn?.(`cabinet-distill: sink rejected: ${String(error)}`); } catch { /* noop */ }
+			});
+		} catch (error) {
+			try { warn?.(`cabinet-distill: dispose failed: ${String(error)}`); } catch { /* noop */ }
+		}
+	};
+	let offEvent;
+	let offDisposed;
+	try { offEvent = ctx.on('session/event', onEvent, { global: true }); } catch { offEvent = undefined; }
+	try { offDisposed = ctx.on('session/disposed', onDisposed, { global: true }); } catch { offDisposed = undefined; }
+	return () => {
+		try { offEvent?.(); } catch { /* already disposed */ }
+		try { offDisposed?.(); } catch { /* already disposed */ }
+		perSession.clear();
+	};
+}
+
 /** Host plugin entry. */
 function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, sessionApi) {
 	let active = true;
@@ -555,6 +745,12 @@ const inject = ['systemPrompt', 'loader', 'sessionProjections'];
 
 /** Register the runtime member block as a prompt section. */
 async function apply(ctx, config) {
+	// Experience distill: subscribes only when distill.enabled (zero overhead off).
+	ctx.effect(() => makeExperienceDistiller({
+		ctx,
+		config,
+		warn: (message) => { try { ctx.logger?.warn?.(message); } catch { /* logger unavailable */ } }
+	}), 'cabinet: experience distill');
 	let sessionApi;
 	try { sessionApi = await prepareModelSessionApi(ctx); }
 	catch { /* Legacy hosts need no records; rc.1 overrides fail closed below. */ }
@@ -602,4 +798,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
