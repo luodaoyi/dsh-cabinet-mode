@@ -4294,3 +4294,36 @@ assert.equal(prbNodes.filter((node) => node.props?.['data-cabinet-member-reports
 assert.ok(prbNodes.some((node) => typeof node.props?.['data-cabinet-member-bureau'] === 'string' && node.props['data-cabinet-member-bureau'] !== ''), 'bureau label reuses the existing bureau tag');
 assert.ok(prbNodes.some((node) => node.props?.['data-cabinet-member-roster'] === '1'), 'roster (编制) line renders');
 console.log('PASS PR-B: badge line (bureau tag reused, 3 mates report to the lead, lead card silent, writeScopes shows first two + 等 1 项 with full title, absent task renders no row) and team overview (total 4 incl. lead, running 2, failed 1, tokens 6000 from 1k/2k/3k with lead skipped, missing rates render an em dash never 0/NaN/currency)');
+
+// --- task-137 P1: owner stored as the member id still resolves activeTask and its scopes row ---
+const p137Team = { members: [
+  { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+  { id: 'probe-mate', name: 'gongbu-shangshu', role: 'mate', phase: 'active' },
+], tasks: [{ id: 't-9', ownerName: 'probe-mate', subject: 'S', status: 'in_progress', writeScopes: ['client.js', 'docs/x.md'] }] };
+const p137Projections = { 'lead-session': { values: { agentTeam: p137Team } } };
+const p137Panel = () => client.CabinetPanel({
+  sessionId: 'lead-session',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: p137Projections }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+});
+const p137Nodes = elements(p137Panel());
+const p137ScopeRows = p137Nodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(p137ScopeRows.length, 1, 'owner stored as the member id still yields the activeTask scopes row');
+assert.ok(JSON.stringify(p137ScopeRows[0]).includes('client.js'), 'scopes row renders the write scopes for an id-owned task');
+assert.equal(p137ScopeRows[0].props.title, 'client.js, docs/x.md', 'title carries both scopes');
+// owner stored as the display name keeps working (the PR-B case above already
+// asserts name-matched rendering; this pins both identities side by side).
+const p137NameTeam = { members: p137Team.members, tasks: [{ id: 't-10', ownerName: 'gongbu-shangshu', subject: 'S2', status: 'in_progress', writeScopes: ['index.js'] }] };
+const p137NameProjections = { 'lead-session': { values: { agentTeam: p137NameTeam } } };
+const p137NameNodes = elements(client.CabinetPanel({
+  sessionId: 'lead-session',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: p137NameProjections }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+}));
+const p137NameRows = p137NameNodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(p137NameRows.length, 1, 'owner stored as the display name still yields the scopes row');
+console.log('PASS task-137: owner-by-id and owner-by-name both resolve the active task and render its writeScopes row');
