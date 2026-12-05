@@ -834,7 +834,7 @@ assert.ok(sweepBody && !sweepBody.includes('conic-gradient'), 'the sweep rule bo
 // Historical tokens cannot be repriced using a current model selection.
 for (const model of ['deepseek-chat', 'auto/deepseek-v4.1-flash', 'xiaomi/mimo-v2.6-flash', 'openai-codex/gpt-5.x']) {
   const card = elements(client.MemberCard({ member: { id: 'cost', name: 'cost', phase: 'active' }, model,
-    usage: { tokens: 1000000, buckets: { uncachedInputTokens: 1000000 } }, statusLabel: s => s, t: zhT }));
+    usage: { tokens: 1000000 }, statusLabel: s => s, t: zhT }));
   assert.ok(!card.some(node => node.props?.key === 'cost'), 'no unsupported currency estimate for ' + model);
 }
 assert.ok(pulseCss.includes('will-change:offset-distance'), 'the dot hints only its animated offset distance');
@@ -4251,3 +4251,138 @@ console.log('PASS 第七批：左列只放顶层会话（useSessions 快照过�
 console.log('PASS 第六批：左列改会话列表（无合成项、顶层 DSH 会话按 updatedAt 倒序，标题/时间/内阁群聊标记，默认选中最近更新且**有阁臣**（除 lead 外还有成员）的会话（全无阁臣时退回最近更新），点击在本页选中并切换右侧群聊、无通道也照常工作）、成员设置收成左列单入口（默认不占位，点开替换左列、关闭回列表）、点消息头/头像经既有 uiWorkspace 通道（openCabinetSession → childSessionId + continuable / 首辅 plain id）进成员完整会话，无 id 或成员失败时退化为不可点并给提示，无服务时返回 false 不抛异常');
 console.log('PASS 第五批：微信式气泡（别人左侧浅色/自己右侧 #95EC69 绿、圆角内边距、maxWidth 70%、头像 28px、气泡内 markdown 与工具折叠仍在）、时间戳与连续同人聚合（首行与 ≥5 分钟/跨天显示、同人紧凑省名）、进入即贴底（ref 挂载滚到底、贴底跟随状态 data-cabinet-groupchat-follow 随滚动切换、纯函数无定时器）、@成员派活（输入 @ 弹首辅与阁臣候选、插入可解析 @官职名 标记、目标与正文分离、投递到成员会话、无成员通道时显式降级为发首辅并保留 @标记且 UI 说明）');
 console.log('PASS 第二批：markdown 双路径（宿主 MarkdownText 可解析时用组件、seed 缺失或 require 抛错时降级自绘且不炸插件；子集标题/列表/代码块/行内代码/粗体/链接/裸文本 + 无 innerHTML + javascript:/file: 拒绝）、模型目录真实 groups 与「本机无 adapter」显式提示、当前模型读 modelSelection 投影、模型保存后生效说明与 fail-closed 风险提示（且全源无「未生效」字样）、独立内阁整页自带会话选择器（默认最近更新且有阁臣、子会话不入列、会话内记忆）、sidebar.panellist + main 注册且设置页旧 members section 已清理');
+
+// --- PR-B: 工牌编制行（bureau/汇报/写入范围）+ 团队总览（人数/运行中/失败/token，无费用） ---
+const prbTeam = { members: [
+  { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+  { id: 'm-a', name: 'hanlin-bianxiu', role: 'mate', phase: 'active' },
+  { id: 'm-b', name: 'gongbu-shangshu', role: 'mate', phase: 'active' },
+  { id: 'm-c', name: 'dalisi-qing', role: 'mate', phase: 'failed' },
+], tasks: [{ id: 't-1', ownerName: 'hanlin-bianxiu', subject: 'S', status: 'in_progress', writeScopes: ['client.js', 'scripts/test-client.mjs', 'docs/x.md'] }] };
+const prbProjections = { 'lead-session': { values: { agentTeam: prbTeam } } };
+for (const [id, tok] of [['m-a', 1000], ['m-b', 2000], ['m-c', 3000]]) prbProjections[id] = { values: { tokenUsage: { uncachedInputTokens: tok } } };
+const prbPanel = () => client.CabinetPanel({
+  sessionId: 'lead-session',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: prbProjections }),
+  useSessionStatus: (select) => select(new Map([['m-a', { running: true }], ['m-b', { running: true }]])),
+  t: (key) => client.zh[key] || key,
+});
+const prbNodes = elements(prbPanel());
+const prbOverview = prbNodes.find((node) => node.props?.['data-cabinet-team-overview'] === '1');
+assert.ok(prbOverview, 'team overview row renders');
+const prbVal = (name) => { const n = prbNodes.find((node) => node.props && name in node.props); return n === undefined ? undefined : n.props[name]; };
+assert.equal(prbVal('data-cabinet-team-total'), '4', 'total counts lead + 3 mates');
+assert.equal(prbVal('data-cabinet-team-running'), '2', 'two mates running (lead idle)');
+assert.equal(prbVal('data-cabinet-team-failed'), '1', 'one failed mate');
+assert.equal(prbVal('data-cabinet-team-tokens'), '6000', 'team tokens sum 1000+2000+3000, lead without usage skipped');
+const prbOverviewJson = JSON.stringify(prbOverview);
+assert.ok(!prbOverviewJson.includes('估算费用'), 'cost label never renders (no price source)');
+assert.ok(!prbOverviewJson.includes('$'), 'no currency amount is ever rendered');
+// details 结构（task-144①）：summary 只放标题，指标全在内容区 body——折叠（切
+// open）才真隐藏。单测是假 DOM、无布局，真实隐藏由 3096 浏览器点一次补证据。
+const prbKids = (prbOverview.children || prbOverview.props.children || []).flat(Infinity);
+assert.equal(prbKids.length, 2, 'details carries exactly summary + body');
+assert.ok(!JSON.stringify(prbKids[0]).includes('data-cabinet-team-running'), 'metrics stay out of the summary');
+assert.ok(JSON.stringify(prbKids[0]).includes(client.zh['team.overview']), 'summary keeps only the title');
+assert.equal(prbKids[1].props['data-cabinet-team-overview-body'], '1', 'metrics live in the collapsible body');
+assert.ok(JSON.stringify(prbKids[1]).includes('data-cabinet-team-running'), 'body carries the running metric');
+// 工牌：有 activeTask.writeScopes 的成员渲染前两项 + 等 N 项，title 全量。
+const prbScopeRows = prbNodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(prbScopeRows.length, 1, 'only the tasked mate carries a scopes row (no activeTask -> no row)');
+const prbScope = prbScopeRows[0];
+const prbScopeText = JSON.stringify(prbScope);
+assert.ok(prbScopeText.includes('client.js') && prbScopeText.includes('scripts/test-client.mjs'), 'first two write scopes render');
+assert.ok(prbScopeText.includes('\u7B49 1 \u9879'), 'remaining scope renders as 等 1 项');
+assert.ok(!String(prbScope.children).includes('docs/x.md'), 'the third scope stays behind 等 N 项');
+assert.equal(prbScope.props.title, 'client.js, scripts/test-client.mjs, docs/x.md', 'title carries the full scope list');
+// 汇报对象：3 个阁臣有、首辅没有；衙门复用 bureauOf 标签。
+assert.equal(prbNodes.filter((node) => node.props?.['data-cabinet-member-reports'] === '1').length, 3, 'mates report to the lead; the lead card never shows a report line');
+assert.ok(prbNodes.some((node) => typeof node.props?.['data-cabinet-member-bureau'] === 'string' && node.props['data-cabinet-member-bureau'] !== ''), 'bureau label reuses the existing bureau tag');
+assert.ok(prbNodes.some((node) => node.props?.['data-cabinet-member-roster'] === '1'), 'roster (编制) line renders');
+console.log('PASS PR-B: badge line (bureau tag reused, 3 mates report to the lead, lead card silent, writeScopes shows first two + 等 1 项 with full title, absent task renders no row) and team overview (total 4 incl. lead, running 2, failed 1, tokens 6000 from 1k/2k/3k with lead skipped, metrics live in the collapsible body, no cost label or currency ever renders)');
+
+// --- task-137 P1: owner stored as the member id still resolves activeTask and its scopes row ---
+const p137Team = { members: [
+  { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+  { id: 'probe-mate', name: 'gongbu-shangshu', role: 'mate', phase: 'active' },
+], tasks: [{ id: 't-9', ownerName: 'probe-mate', subject: 'S', status: 'in_progress', writeScopes: ['client.js', 'docs/x.md'] }] };
+const p137Projections = { 'lead-session': { values: { agentTeam: p137Team } } };
+const p137Panel = () => client.CabinetPanel({
+  sessionId: 'lead-session',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: p137Projections }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+});
+const p137Nodes = elements(p137Panel());
+const p137ScopeRows = p137Nodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(p137ScopeRows.length, 1, 'owner stored as the member id still yields the activeTask scopes row');
+assert.ok(JSON.stringify(p137ScopeRows[0]).includes('client.js'), 'scopes row renders the write scopes for an id-owned task');
+assert.equal(p137ScopeRows[0].props.title, 'client.js, docs/x.md', 'title carries both scopes');
+// owner stored as the display name keeps working (the PR-B case above already
+// asserts name-matched rendering; this pins both identities side by side).
+const p137NameTeam = { members: p137Team.members, tasks: [{ id: 't-10', ownerName: 'gongbu-shangshu', subject: 'S2', status: 'in_progress', writeScopes: ['index.js'] }] };
+const p137NameProjections = { 'lead-session': { values: { agentTeam: p137NameTeam } } };
+const p137NameNodes = elements(client.CabinetPanel({
+  sessionId: 'lead-session',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: p137NameProjections }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+}));
+const p137NameRows = p137NameNodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(p137NameRows.length, 1, 'owner stored as the display name still yields the scopes row');
+console.log('PASS task-137: owner-by-id and owner-by-name both resolve the active task and render its writeScopes row');
+
+// --- task-144②：别名首辅 + 任务归规范 id 'lead' + 无 running → 卡片与总览一致 ---
+const aliasTeam = { members: [
+  { id: 'sess-alias', name: '内阁首辅', role: 'lead', phase: 'active' },
+  { id: 'm-x', name: 'hanlin-bianxiu', role: 'mate', phase: 'active' },
+], tasks: [{ id: 't-alias', ownerName: 'lead', subject: 'S', status: 'in_progress', writeScopes: ['client.js'] }] };
+const aliasNodes = elements(client.CabinetPanel({
+  sessionId: 'sess-alias',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: { 'sess-alias': { values: { agentTeam: aliasTeam } } } }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+}));
+const aliasOverview = aliasNodes.find((node) => node.props?.['data-cabinet-team-overview'] === '1');
+assert.ok(aliasOverview, 'overview renders for the alias lead team');
+const aliasRunning = aliasNodes.find((node) => node.props && 'data-cabinet-team-running' in node.props);
+assert.equal(aliasRunning.props['data-cabinet-team-running'], '1', 'alias lead owning an in_progress owner=lead task counts as running in the overview');
+const aliasScopeRows = aliasNodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(aliasScopeRows.length, 1, 'the lead card (not the mate) resolves the lead-owned task via the shared ownership fn');
+assert.ok(JSON.stringify(aliasScopeRows[0]).includes('client.js'), 'lead card renders the writeScopes row of the lead-owned task');
+const aliasLeadCard = aliasNodes.find((node) => String(node.props?.className || '').includes('cabinet-card-lead'));
+assert.ok(aliasLeadCard, 'the lead card renders under an alias name');
+assert.equal(aliasLeadCard.props['data-cabinet-sweep'], '1', 'lead card is live (in_progress task) — same signal the overview count uses');
+console.log('PASS task-144: alias lead + owner=lead + no running marker -> overview running 1, lead card live and its scopes row agree (memberOwnsTask shared everywhere)');
+
+// --- task-151：首辅以「内阁大学士」出现，任务 ownerName 挂同系别名「大学士」 ---
+// 两词都在 BUREAUX lead 9 项表内、旧 3 项表外；且 owner ≠ 成员名——若同名会在
+// memberOwnsTask 第一步（owner===member.name）短路，反向验证（把表改回 3 项）永不红。
+const dsxTeam = { members: [
+  { id: 'sess-dsx', name: '内阁大学士', role: 'lead', phase: 'active' },
+  { id: 'm-hanlin', name: 'hanlin-bianxiu', role: 'mate', phase: 'active' },
+], tasks: [{ id: 't-dsx', ownerName: '大学士', subject: 'S', status: 'in_progress', writeScopes: ['client.js'] }] };
+const dsxNodes = elements(client.CabinetPanel({
+  sessionId: 'sess-dsx',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: { 'sess-dsx': { values: { agentTeam: dsxTeam } } } }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+}));
+const dsxOverview = dsxNodes.find((node) => node.props?.['data-cabinet-team-overview'] === '1');
+assert.ok(dsxOverview, 'overview renders for the 内阁大学士 lead team');
+const dsxRunning = dsxNodes.find((node) => node.props && 'data-cabinet-team-running' in node.props);
+assert.equal(dsxRunning.props['data-cabinet-team-running'], '1', 'owner=大学士 is live for the alias lead — overview counts it');
+const dsxScopeRows = dsxNodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(dsxScopeRows.length, 1, 'the lead card resolves the 大学士-owned task (no 未分派)');
+assert.ok(JSON.stringify(dsxScopeRows[0]).includes('client.js'), 'writeScopes row renders on the lead card');
+const dsxLeadCard = dsxNodes.find((node) => String(node.props?.className || '').includes('cabinet-card-lead'));
+assert.ok(dsxLeadCard, 'lead card renders for the alias lead');
+assert.equal(dsxLeadCard.props['data-cabinet-sweep'], '1', 'lead card live signal agrees with the overview count');
+const dsxBureau = dsxNodes.find((node) => node.props?.['data-cabinet-member-bureau'] === '内阁首辅');
+assert.ok(dsxBureau, 'BUREAUX labels the alias lead 工牌 as 内阁首辅');
+console.log('PASS task-151: alias lead 内阁大学士 owns ownerName=大学士 via the single BUREAUX lead table — card, bureau label and overview count agree');

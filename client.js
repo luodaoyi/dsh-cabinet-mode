@@ -2397,6 +2397,10 @@ window.__ModuleLoader__.load({
 			'@supports not (offset-path:rect(0 100% 100% 0 round 12px)){[data-cabinet-sweep]::before{display:none}}',
 			'[data-cabinet-sweep] > *{position:relative;z-index:1}',
 			'@media (prefers-reduced-motion: reduce){[data-cabinet-sweep]::before{animation:none!important;display:none}}',
+			// 折叠必须真隐藏（task-144①）：本宿主引擎的 closed <details> 不隐藏
+			// 子节点（实测无样式子节点 clientHeight 仍 >0），且子节点内联 display
+			// 会压过任何非 important 规则——用作用域内 !important 兜底，开合即显隐。
+			'[data-cabinet-team-overview]:not([open]) > *:not(summary),[data-cabinet-member-tasks]:not([open]) > *:not(summary){display:none!important}',
 			// 右栏拖拽手柄 hover 高亮（宽度可调，见 CABINET_RAIL_DEFAULT_WIDTH）。
 			'[data-cabinet-rail-handle]:hover{background:rgba(79,140,255,.45)}',
 			// running avatar: rotating conic ring (panel + native roster) and glow
@@ -3391,6 +3395,26 @@ window.__ModuleLoader__.load({
 			return best;
 		}
 
+		// 归属唯一口径（task-144/task-151）：首辅卡、团队总览运行中计数、泳道 taskCount
+		// 都走这里。双身份：任务板可能存显示名或成员 id，两者都算。首辅别名只有一份
+		// 真源——BUREAUX 的 lead 项（与 index.js:52 同源），这里仅缓存、不再自抄：
+		// 自抄的第三份会和 BUREAUX 漂移，表外别名（如「大学士」）会「工牌标内阁首辅、
+		// 归属却判不上」→ 任务掉进未分派（task-151 深审）。
+		const LEAD_BUREAU_ALIASES = new Set(
+			((BUREAUX.find((bureau) => bureau.key === 'lead') || { aliases: [] }).aliases) || []
+		);
+		function memberOwnsTask(member, task, leadSessionId) {
+			if (member === undefined || member === null || task === undefined || task === null) return false;
+			const owner = task.ownerName;
+			if (typeof owner !== 'string' || owner === '') return false;
+			if (owner === member.name || owner === member.id) return true;
+			// owner 是首辅身份（规范 id 或首辅别名，查 BUREAUX 真源）才继续；
+			// 其余 owner 只按显示名/成员 id 归属，与别名表无关。
+			if (owner !== 'lead' && !LEAD_BUREAU_ALIASES.has(owner)) return false;
+			if (member.role === 'lead' || member.id === 'lead' || LEAD_BUREAU_ALIASES.has(member.name)) return true;
+			// 未显式标 mate 的当前绑定会话兜底；显式阁臣绝不冒领首辅任务。
+			return typeof leadSessionId === 'string' && leadSessionId !== '' && member.id === leadSessionId && member.role !== 'mate';
+		}
 		function Chip({ color, children, title, onClick }) {
 			return h('span', {
 				title,
@@ -3589,8 +3613,7 @@ window.__ModuleLoader__.load({
 					segments: sum > 0 ? parts.map((part) => ({ key: part.key, ratio: part.value / sum })) : []
 				};
 			}
-			// 4 桶原样带给费用估算（costOf 只认真实分项，不拿合计拆桶瞎算）。
-			return { tokens, elapsedMs, context, buckets: source.tokenUsage?.totals ?? source.tokenUsage };
+			return { tokens, elapsedMs, context };
 		}
 
 		/**
@@ -3743,7 +3766,6 @@ window.__ModuleLoader__.load({
 			// indicates task bookkeeping, which may remain in_progress while idle.
 			const taskLive = activeTask !== null && activeTask !== undefined && activeTask.status === 'in_progress';
 			const animating = member.phase === 'active' && (running === true || taskLive);
-			// 估算费用：有单价有分项才显示金额，否则 —；title 标明估算非账单。
 			const status = member.phase === 'active' ? (running === true ? 'running' : 'inactive') : member.phase;
 			const canOpen = typeof onOpen === 'function'
 				&& isCurrent !== true
@@ -3825,6 +3847,24 @@ window.__ModuleLoader__.load({
 					}, '\u25cf'), activeTask.subject]
 					// 没有任务不代表进程空闲；运行、启动和失败状态不能标为空闲。
 					: tt(status === 'inactive' ? 'status.inactive' : 'member.noTask')),
+				// PR-B 工牌：编制行（衙门复用 bureauOf 标签 + 汇报对象，首辅不显汇报）。
+				(() => {
+					const bureau = bureauOf(member.name);
+					const segments = [];
+					if (bureau !== null && bureau !== undefined && bureau.matched === true && typeof bureau.label === 'string' && bureau.label !== '') segments.push(h('span', { key: 'b', 'data-cabinet-member-bureau': bureau.label }, bureau.label));
+					if (lead !== true) segments.push(h('span', { key: 'r', 'data-cabinet-member-reports': '1' }, tt('member.reportsTo')));
+					if (segments.length === 0) return null;
+					return h('div', { key: 'roster', 'data-cabinet-member-roster': '1', style: { fontSize: 11, color: INK3, marginTop: 4, minWidth: 0, display: 'flex', gap: 8, flexWrap: 'wrap' } }, segments);
+				})(),
+				// 可写范围独立成行：无 activeTask.writeScopes 就不渲染、不占位。
+				(() => {
+					const scopes = activeTask !== undefined && activeTask !== null && Array.isArray(activeTask.writeScopes)
+						? activeTask.writeScopes.filter((scope) => typeof scope === 'string' && scope !== '') : [];
+					if (scopes.length === 0) return null;
+					const shown = scopes.slice(0, 2).join(', ');
+					const more = scopes.length > 2 ? ' ' + tt('member.scopesMore').replace('{n}', String(scopes.length - 2)) : '';
+					return h('div', { key: 'scopes', 'data-cabinet-member-scopes': String(scopes.length), title: scopes.join(', '), style: { fontSize: 11, color: INK3, marginTop: 3, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, shown + more);
+				})(),
 				// 故障必须可见：member.error 整行红字（模型行已按截图移除）。
 				member.error ? h('div', {
 					key: 'err',
@@ -5710,7 +5750,7 @@ window.__ModuleLoader__.load({
 					// 与事件数是真实计数——缺的不编。
 					const model = modelOf(member.id);
 					const usage = usageOfMember(member);
-					const taskCount = tasks.filter((task) => task !== null && task !== undefined && task.ownerName === (member.name || member.id)).length;
+					const taskCount = tasks.filter((task) => memberOwnsTask(member, task, sessionId)).length;
 					const canOpen = typeof openMemberSession === 'function' && openableMember(member);
 					return h('div', {
 						key: member.id,
@@ -5825,15 +5865,21 @@ window.__ModuleLoader__.load({
 				return h('div', { ref: panelRef, style: PANEL }, body);
 			}
 
-			const isLeadTask = (task) => task.ownerName === 'lead' || (lead !== undefined && task.ownerName === lead.name);
+			const isLeadTask = (task) => memberOwnsTask(leadShown, task, sessionId);
 			const unassigned = tasks.filter((task) => !task.ownerName);
 			const leadOwn = tasks.filter((task) => task.ownerName !== undefined && isLeadTask(task));
 
-			const ownerMemberOf = (task) => (task && task.ownerName && !isLeadTask(task) ? memberByName.get(task.ownerName) : undefined);
+			const ownerMemberOf = (task) => {
+				if (!task || !task.ownerName || isLeadTask(task)) return undefined;
+				const byName = memberByName.get(task.ownerName);
+				if (byName !== undefined) return byName;
+				return members.find((m) => m !== null && m !== undefined && m.id === task.ownerName);
+			};
 			const openOwnerSession = (task) => openMemberSession(ownerMemberOf(task));
 			// Per-task opener handed to TaskLine: null means "do not bind".
 			const ownerOpener = (task) => (openableMember(ownerMemberOf(task)) ? openOwnerSession : null);
 			const rosterNames = new Set(mates.map((member) => member.name));
+			for (const member of mates) rosterNames.add(member.id);
 			const foreignOwners = [];
 			for (const task of tasks) {
 				if (typeof task.ownerName !== 'string' || task.ownerName === '' || isLeadTask(task)) continue;
@@ -5897,6 +5943,38 @@ window.__ModuleLoader__.load({
 				cells.push({ key: 'group:' + owner, title: memberLabel(owner), tasks: tasks.filter((task) => task.ownerName === owner) });
 			}
 
+			// PR-B 团队总览（顶部一行，details 可折叠）：人数/运行中/失败用现有
+			// running 与 animating 口径；token 合计复用 teamUsageOf；归属统一走
+			// memberOwnsTask（与首辅卡、泳道 taskCount 同一口径）；无价格来源，不渲染费用。
+			const overviewUsages = [leadUsage, ...mateUsages];
+			const overviewTokens = teamUsageOf(overviewUsages).tokens;
+			const overviewLiveOf = (member) => {
+				if (member === undefined || member === null || member.phase !== 'active') return false;
+				if (runningOf(member.id) === true) return true;
+				const own = tasks.filter((task) => memberOwnsTask(member, task, sessionId));
+				const at = activeTaskOf(own);
+				return at !== null && at !== undefined && at.status === 'in_progress';
+			};
+			const overviewRunning = members.filter(overviewLiveOf).length;
+			const overviewFailed = members.filter((member) => member !== undefined && member !== null && member.phase === 'failed').length;
+			const overviewRow = members.length === 0 ? null : h('details', {
+				key: 'overview',
+				'data-cabinet-team-overview': '1',
+				open: true,
+				style: { position: 'relative', zIndex: 1, boxSizing: 'border-box', fontSize: 11.5, color: INK2, marginBottom: 12, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.3))', borderRadius: 8, background: 'var(--dsw-alias-bg-layer-1, light-dark(#ffffff, #26292d))' }
+			}, [
+				// summary 只放标题：指标全部进内容区，折叠（切 open）才真正隐藏；
+				// 原实现把指标全塞在 summary 里，点开合只切 open、内容永远可见。
+				h('summary', { key: 'sum', style: { cursor: 'pointer', fontWeight: 600, color: INK } }, tt('team.overview')),
+				h('div', { key: 'ovbody', 'data-cabinet-team-overview-body': '1', style: { display: 'flex', gap: 10, flexWrap: 'wrap', minWidth: 0, paddingTop: 4 } }, [
+					h('span', { key: 'tot', 'data-cabinet-team-total': String(members.length) }, tt('team.total') + ' ' + members.length),
+					h('span', { key: 'run', 'data-cabinet-team-running': String(overviewRunning) }, tt('team.running') + ' ' + overviewRunning),
+					h('span', { key: 'fail', 'data-cabinet-team-failed': String(overviewFailed) }, tt('team.failed') + ' ' + overviewFailed),
+					typeof overviewTokens === 'number' && Number.isFinite(overviewTokens)
+						? h('span', { key: 'tok', 'data-cabinet-team-tokens': String(overviewTokens) }, tt('team.token') + ' ' + formatTokenCount(overviewTokens))
+						: null
+				])
+			]);
 			const treeChildren = [
 				h('svg', {
 					key: 'links',
@@ -5913,6 +5991,7 @@ window.__ModuleLoader__.load({
 					style: { position: 'relative', zIndex: 1, display: 'flex', justifyContent: 'center', marginBottom: 30 }
 				}, leadCard)
 			];
+			if (overviewRow !== null) treeChildren.unshift(overviewRow);
 
 			if (cells.length > 0) {
 				// 分层：每层最多 3 个（用户要求“一排最多三个不挤，更多阁臣再下一层”）。
@@ -5944,7 +6023,10 @@ window.__ModuleLoader__.load({
 					if (cell.member !== undefined) {
 						const member = cell.member;
 						const memberRunning = runningOf(member.id);
-						const own = tasks.filter((task) => task.ownerName === member.name);
+						// Owner identity is dual: task boards store either the display
+						// name or the member id (deploy: owner=probe-mate = id), so both
+						// must resolve or the card shows idle with no scopes row.
+						const own = tasks.filter((task) => memberOwnsTask(member, task, sessionId));
 						content = h(MemberCard, {
 							member,
 							running: memberRunning,
@@ -7290,6 +7372,13 @@ window.__ModuleLoader__.load({
 			'header.title': '内阁',
 			'header.subtitle': '首辅 · 阁臣 · 派活',
 			'summary.members': '成员',
+			'member.reportsTo': '向 首辅 汇报',
+			'member.scopesMore': '等 {n} 项',
+			'team.overview': '团队总览',
+			'team.total': '总人数',
+			'team.running': '运行中',
+			'team.failed': '失败',
+			'team.token': 'Token',
 			'section.roster': '首辅与阁臣 · 派活与任务',
 			'lead.tag': '内阁首辅',
 			'current': '当前',
@@ -7317,8 +7406,6 @@ window.__ModuleLoader__.load({
 			'task.unassigned': '未分派',
 			'usage.tokens': 'token',
 			'usage.elapsed': '耗时',
-			'usage.costEstimate': '按公开单价估算，非官方账单',
-			'usage.costNoRate': '暂无该模型公开单价，不估算',
 			'usage.context': '上下文',
 			'usage.team': '团队合计（含首辅）',
 			'usage.none': '—',
@@ -7459,6 +7546,13 @@ window.__ModuleLoader__.load({
 			'header.title': 'Cabinet',
 			'header.subtitle': 'Lead · ministers · dispatch',
 			'summary.members': 'Members',
+			'member.reportsTo': 'Reports to the Lead',
+			'member.scopesMore': '+{n} more',
+			'team.overview': 'Team overview',
+			'team.total': 'Total',
+			'team.running': 'Running',
+			'team.failed': 'Failed',
+			'team.token': 'Token',
 			'section.roster': 'Lead and ministers · dispatch',
 			'lead.tag': '内阁首辅',
 			'current': 'current',
@@ -7486,8 +7580,6 @@ window.__ModuleLoader__.load({
 			'task.unassigned': 'unassigned',
 			'usage.tokens': 'tokens',
 			'usage.elapsed': 'elapsed',
-			'usage.costEstimate': 'Estimated from public list prices, not an official bill',
-			'usage.costNoRate': 'No public list price for this model, not estimated',
 			'usage.context': 'context',
 			'usage.team': 'team total (incl. lead)',
 			'usage.none': '—',
