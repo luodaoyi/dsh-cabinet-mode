@@ -347,6 +347,30 @@ if (existsSync(PATCH_PATH)) {
     bad('22-row plugin list order', `actual: ${pluginIds.join(',')}`);
   }
 
+  // Real-host evidence (maintainer 2026-12-04): the committed evidence file must
+  // exist with both dispatch-path sections non-empty — CI has no /tmp files, so
+  // the guard checks the in-repo excerpt instead (sanitized, host 3097).
+  const evidenceFile = join(ROOT, 'docs', 'evidence', 'cabinet-card-paths.md');
+  const evidenceProblems = [];
+  if (!existsSync(evidenceFile)) {
+    evidenceProblems.push('docs/evidence/cabinet-card-paths.md missing');
+  } else {
+    const text = readFileSync(evidenceFile, 'utf8');
+    const sections = [
+      ['path-1 new member card+onboarding', /^## 路径①[^\n]*\n([\s\S]*?)(?=^## |^# |$(?![\s\S]))/m],
+      ['path-2 missing-card report then topped-up card', /^## 路径②[^\n]*\n([\s\S]*?)(?=^## |^# |$(?![\s\S]))/m],
+    ];
+    for (const [label, re] of sections) {
+      const m = text.match(re);
+      if (!m) evidenceProblems.push(`${label}: section marker missing`);
+      else if (m[1].trim().length < 80) evidenceProblems.push(`${label}: section empty`);
+    }
+    if (!text.includes('编制卡') || !text.includes('入职包')) evidenceProblems.push('path-1 keywords 编制卡/入职包 missing');
+    if (!text.includes('缺卡七项') || !text.includes('补齐后我立即执行')) evidenceProblems.push('path-2 missing-card/top-up quotes missing');
+  }
+  if (evidenceProblems.length === 0) ok('real-host evidence: committed file has both dispatch paths (card+onboarding / missing-card report)');
+  else bad('real-host evidence', evidenceProblems.join('; '));
+
   const personaChecks = [
     ['Lead identity phrase', 'You are the Team Lead named "lead".'],
     ['teammate identity phrase', 'You are teammate "<name>".'],
@@ -374,6 +398,14 @@ if (existsSync(PATCH_PATH)) {
     ['no reply refusal', '不要因阻塞而拒绝回复'],
     ['reviewer must not be author', '非作者'],
     ['no independent reviewer fallback', '找不到独立评审'],
+    ['staff card sentence', '缺项不许 spawn'],
+    ['default deny policy', '默认拒绝'],
+    ['permission red lines', '权限红线'],
+    ['onboarding pack', '入职包'],
+    ['five-part task card', '五段任务卡'],
+    ['task card completeness', '缺段不许派活'],
+    ['red line refusal semantics', '不得以拒绝为由中止整个任务'],
+    ['onboarding no memory dump', '禁止把整份记忆塞进去'],
   ];
   const personaMissing = personaChecks.filter(([, needle]) => !patchText.includes(needle)).map(([label]) => label);
   if (personaMissing.length === 0) ok('dual-identity persona keywords');
@@ -383,6 +415,17 @@ if (existsSync(PATCH_PATH)) {
   if ((patchText.match(/不得以不适用冒充通过/g) || []).length < 2) replicated.push('mechanical-gate sentence must appear in both duty-7 and order-7');
   if ((patchText.match(/若实在找不到独立评审人/g) || []).length < 2) replicated.push('reviewer-absence closure must appear in both duty-7 and order-7');
   if (replicated.length > 0) bad('review gate replicated in both places', replicated.join('; '));
+
+  // Missing-card guard: the lead must top up an existing member's card before
+  // dispatch, and the member must report the gap instead of inferring scope.
+  // Both sentences are guarded verbatim — deleting either one turns this red.
+  const missingCardSentences = [
+    '须先补齐七项（名称、衙门、汇报对象、可读范围、可写范围、工具调用预算、可调用工具）并在任务书首行传达；阁臣收到无卡任务应回报「缺卡，请首辅补齐」，不得自行推定范围',
+    '本会话没有编制卡时先回报「缺卡，请首辅补齐」再开工，不得自行推定范围',
+  ];
+  const missingCardMissing = missingCardSentences.filter((needle) => !patchText.includes(needle));
+  if (missingCardMissing.length === 0) ok('missing-card path: lead tops up card + member reports gap, never infers scope');
+  else bad('missing-card path sentence', `missing ${missingCardMissing.length} of ${missingCardSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
