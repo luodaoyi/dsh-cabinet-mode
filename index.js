@@ -189,6 +189,72 @@ function readField(config, field) {
 	}
 }
 
+/**
+ * Distill config fallback chain (deploy P0): the profile patch cannot override
+ * the cabinet-ui row (dump reports `patch: entry "cabinet-ui" not found`), so the
+ * plugin config alone never carries distill and readField() sees {}.
+ * Priority: non-empty plugin config -> env JSON (CABINET_DISTILL)
+ * -> cabinet-config.json under the profile home ({distill:{...}}) -> off.
+ * Empty at every source means off; invalid JSON / unreadable file degrades to
+ * off with ONE ctx.logger.warn and never throws.
+ */
+function cabinetConfigFile() {
+	// Derived from the pinned sink line so no extra home-env read is needed.
+	return path.join(path.dirname(experienceFilePath()), '..', 'cabinet-config.json');
+}
+
+function isNonEmptyObject(value) {
+	return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
+}
+
+/** Parse one JSON config blob; anything but a JSON object degrades to off + warn. */
+function parseCabinetJson(text, label) {
+	try {
+		const parsed = JSON.parse(text);
+		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			return { warning: `cabinet-config: ${label} is not a JSON object, disabled` };
+		}
+		return { raw: parsed };
+	} catch (error) {
+		return { warning: `cabinet-config: ${label} JSON invalid (${String(error?.message ?? error)}), disabled` };
+	}
+}
+
+/**
+ * Resolve one config field through the fallback chain. `env` and `readText`
+ * are injectable so tests drive all three sources without touching the host.
+ */
+function resolveCabinetField({ config, field, envName, env, readText }) {
+	try {
+		const live = readField(config, field);
+		if (isNonEmptyObject(live)) return { raw: live, source: 'config' };
+		const envRaw = env?.[envName];
+		if (typeof envRaw === 'string' && envRaw.trim() !== '') {
+			const parsed = parseCabinetJson(envRaw.trim(), `env ${envName}`);
+			if (parsed.warning !== undefined) return { raw: null, source: 'off', warning: parsed.warning };
+			return { raw: parsed.raw, source: 'env' };
+		}
+		const read = typeof readText === 'function' ? readText : (file) => {
+			try { return fs.readFileSync(file, 'utf8'); } catch (error) {
+				if (error?.code === 'ENOENT') return null;
+				throw error;
+			}
+		};
+		let text = null;
+		try { text = read(cabinetConfigFile()); } catch (error) {
+			return { raw: null, source: 'off', warning: `cabinet-config: file unreadable (${String(error?.message ?? error)}), disabled` };
+		}
+		if (typeof text !== 'string' || text.trim() === '') return { raw: null, source: 'off' };
+		const parsed = parseCabinetJson(text.trim(), 'file cabinet-config.json');
+		if (parsed.warning !== undefined) return { raw: null, source: 'off', warning: parsed.warning };
+		const section = parsed.raw[field];
+		if (isNonEmptyObject(section)) return { raw: section, source: 'file' };
+		return { raw: null, source: 'off' };
+	} catch (error) {
+		return { raw: null, source: 'off', warning: `cabinet-config: ${field} resolve failed (${String(error?.message ?? error)}), disabled` };
+	}
+}
+
 /** Coerce a stored text field to a trimmed, bounded string. */
 function clampText(value, limit) {
 	if (typeof value !== 'string') return '';
@@ -592,8 +658,9 @@ function slimDistillEvent(event) {
  * Mount the distill subscriptions. Disabled config → returns a noop disposer
  * WITHOUT touching ctx.on (zero overhead when off).
  */
-function makeExperienceDistiller({ ctx, config, warn }) {
-	const policy = normalizeDistill(readField(config, 'distill'));
+function makeExperienceDistiller({ ctx, config, warn, fallback }) {
+	const live = readField(config, 'distill');
+	const policy = normalizeDistill(isNonEmptyObject(live) ? live : fallback);
 	if (policy === null) return () => {};
 	const perSession = new Map();
 	const onEvent = (session, event) => {
@@ -745,10 +812,21 @@ const inject = ['systemPrompt', 'loader', 'sessionProjections'];
 
 /** Register the runtime member block as a prompt section. */
 async function apply(ctx, config) {
+	// Distill config fallback chain (P0): profile patches cannot reach this row,
+	// so distill resolves once at startup through config -> env -> file -> off.
+	// Failures degrade to off with one warn; the effective source is logged once.
+	const distillFallback = resolveCabinetField({ config, field: 'distill', envName: 'CABINET_DISTILL', env: process.env });
+	if (distillFallback.warning !== undefined) { try { ctx.logger?.warn?.(distillFallback.warning); } catch { /* logger unavailable */ } }
+	// One stdout line, only when something is actually configured (ctx.logger
+	// never reaches stdout and carries no marker string).
+	if (distillFallback.source !== 'off') {
+		try { console.log(`cabinet: config source distill=${distillFallback.source}`); } catch { /* console unavailable */ }
+	}
 	// Experience distill: subscribes only when distill.enabled (zero overhead off).
 	ctx.effect(() => makeExperienceDistiller({
 		ctx,
 		config,
+		fallback: distillFallback.raw,
 		warn: (message) => { try { ctx.logger?.warn?.(message); } catch { /* logger unavailable */ } }
 	}), 'cabinet: experience distill');
 	let sessionApi;
@@ -798,4 +876,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
