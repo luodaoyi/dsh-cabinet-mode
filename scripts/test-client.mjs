@@ -1744,6 +1744,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
       getSnapshot: () => window,
       subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
       push: (entries2) => { revision += 1; window = makeWindow(entries2, revision); for (const listener of Array.from(listeners)) listener(); },
+      setHasMore: (flag) => { window = { ...window, hasMore: flag === true }; for (const listener of Array.from(listeners)) listener(); },
     };
   };
   const leadEntries = [
@@ -1765,6 +1766,9 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
   // The composer's only public send channel is the retained reference's own
   // SessionFace.prompt(content, mode) (contract/session.d.ts ISession.prompt).
   const promptCalls = [];
+  const loadOlderCalls = [];
+  // F12/F4：可控 deferred loader——开启后 loadOlder 挂起，由测试手动 resolve。
+  const loadOlderControl = { deferred: false, pending: [] };
   // uiWorkspace.openSession targets recorded by the injected stub (drill-down).
   const openedTargets = [];
   const makeReference = (id) => {
@@ -1780,6 +1784,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
           eventSource: { getSnapshot: () => sources[id].getSnapshot(), subscribe: () => () => {} },
           session: {
             prompt: (content, mode) => { promptCalls.push({ id, content, mode }); return Promise.resolve({ ok: true, value: { accepted: true } }); },
+            loadOlder: () => { loadOlderCalls.push(id); if (loadOlderControl.deferred) return new Promise((resolve) => { loadOlderControl.pending.push({ id, resolve }); }); return Promise.resolve({ ok: true }); },
           },
         };
       },
@@ -1864,12 +1869,13 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
   const groupPanel = (overrides) => {
     const raw = client.CabinetPanel({
 
-    sessionId: 'lead-session',
+    sessionId: overrides && typeof overrides.sessionId === 'string' ? overrides.sessionId : 'lead-session',
     useSession: (select) => select({}),
-    useSessions: (select) => select({ projectionsBySession: { 'lead-session': { values: { agentTeam: (overrides && overrides.team) || groupTeam } } } }),
+    useSessions: (select) => select({ projectionsBySession: { 'lead-session': { values: { agentTeam: (overrides && overrides.team) || groupTeam } }, '': { values: { agentTeam: (overrides && overrides.team) || groupTeam } } } }),
     useSessionStatus: (select) => select(new Map()),
     t: (key) => ((overrides && overrides.dictionary) || client.zh)[key] || key,
       activeTab: overrides && typeof overrides.activeTab === 'string' ? overrides.activeTab : groupTab,
+    parentSessionIdHint: overrides && typeof overrides.parentSessionIdHint === 'string' ? overrides.parentSessionIdHint : undefined,
     });
     const tree = elements(raw);
     return tree;
@@ -2789,13 +2795,17 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
       { id: 'm-works', name: 'works', role: 'mate', phase: 'active' },
       { id: 'm-quiet', name: 'quiet', role: 'mate', phase: 'active' }
     ], tasks: [{ id: '7', subject: '时间线联动任务', status: 'in_progress', ownerName: 'works' }] };
-    // lead：3 条真实消息，前两条带 taskId（方块写任务号），第三条没有（写序号）；
-    // works：3 条不带 taskId（全部写序号）；
+    // 脉冲模型的三类协作事件：委派（lead 日志里的 subagent/catalog）、跨 Agent 投递
+    // （agent-message）、子代理办结（subagent-settled）。普通 user/assistant 行只进
+    // 群聊，不上脉冲轴；team/task 只喂任务轨道（开工那一刻的槽位）。
     // quiet：没有 source → 快照读取失败 → 不可用行（time 0）→ 无事件 → 不画泳道。
     sources['lead-session'] = makeSource([
       durable('user/message', 1, 1000, { role: 'user', content: [{ type: 'text', text: '第一问' }], source: { kind: 'user', rpcId: 'r-lead-1' }, taskId: '7' }),
-      durable('assistant/message', 2, 2000, { message: { role: 'assistant', content: [{ type: 'text', text: '答一' }] }, taskId: '7' }),
-      durable('user/message', 3, 3000, { role: 'user', content: [{ type: 'text', text: '第二问' }], source: { kind: 'user', rpcId: 'r-lead-3' } })
+      durable('team/task', 2, 1600, { task: { id: '7', subject: '时间线联动任务', status: 'in_progress', ownerId: 'm-works' } }),
+      durable('subagent/catalog', 3, 2000, { childId: 'm-works', childCreatedAt: 2000, label: 'works' }),
+      durable('assistant/message', 4, 3000, { message: { role: 'assistant', content: [{ type: 'text', text: '答一' }] }, taskId: '7' }),
+      durable('user/message', 5, 4000, { role: 'user', content: [{ type: 'text', text: '交付' }], source: { kind: 'agent-message', senderSessionId: 'm-works', senderName: 'works' } }),
+      durable('user/message', 6, 5000, { role: 'user', content: [{ type: 'text', text: '办结' }], source: { kind: 'subagent-settled', senderSessionId: 'm-works' } })
     ]);
     sources['m-works'] = makeSource([
       durable('user/message', 1, 1500, { role: 'user', content: [{ type: 'text', text: '开工' }], source: { kind: 'user', rpcId: 'r-works-1' } }),
@@ -2829,10 +2839,42 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     const lanes = nodesOf(tlView.tree, 'data-cabinet-timeline-lane');
     assert.deepEqual(lanes.map((node) => node.props['data-cabinet-timeline-lane']), ['lead-session', 'm-works'], 'two event lanes render; the member without events draws no lane');
 
-    const events = nodesOf(tlView.tree, 'data-cabinet-timeline-event');
-    assert.equal(events.length, 6, 'six events render (3 per lane), got ' + events.length);
+    // 脉冲模型：只排协作事件（委派 / 投递 / 办结），一条一个 22px 方块。
+    const squares = nodesOf(tlView.tree, 'data-cabinet-timeline-event-kind');
+    assert.equal(squares.length, 3, 'three collaboration events render as squares, got ' + squares.length);
+    const kindsOf = (lane) => findNodes([lane], (node) => node.props?.['data-cabinet-timeline-event-kind'] !== undefined).map((node) => node.props['data-cabinet-timeline-event-kind']);
+    const leadSquares = findNodes([lanes[0]], (node) => node.props?.['data-cabinet-timeline-event-kind'] !== undefined);
+    const workSquares = findNodes([lanes[1]], (node) => node.props?.['data-cabinet-timeline-event-kind'] !== undefined);
+    assert.deepEqual(kindsOf(lanes[0]), ['relay', 'settled'], 'the lead lane carries the relay and the settled tick, got ' + JSON.stringify(kindsOf(lanes[0])));
+    assert.deepEqual(kindsOf(lanes[1]), ['delegation'], 'the works lane carries its delegation square, got ' + JSON.stringify(kindsOf(lanes[1])));
+    assert.equal(flatText(leadSquares[0]), '+', 'a relay draws a plus, got ' + JSON.stringify(flatText(leadSquares[0])));
+    assert.equal(flatText(leadSquares[1]), '\u2713', 'a settled event draws a check, got ' + JSON.stringify(flatText(leadSquares[1])));
+    assert.equal(leadSquares[0].props['data-cabinet-timeline-event-from'], 'm-works', 'the relay square names its sender');
+    assert.equal(workSquares[0].props['data-cabinet-timeline-event-from'], 'lead-session', 'the delegation square names its sender');
+    assert.equal(workSquares[0].props['data-cabinet-timeline-event-to'], 'm-works', 'the square lands on the receiver lane');
+    assert.equal(workSquares[0].props.style.border, '1.5px solid hsl(138 58% 52%)', 'the receiver lane takes its family hue, got ' + workSquares[0].props.style.border);
+    assert.equal(leadSquares[0].props.style.border, '1.5px solid hsl(217 91% 60%)', 'lane index 0 is the fixed lead blue, got ' + leadSquares[0].props.style.border);
+    assert.ok(String(workSquares[0].props.style.background).indexOf('/ .16') !== -1, 'the square fill is the same hue at 16%, got ' + workSquares[0].props.style.background);
+    assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-stem').length, 0, 'the pill timeline stems are gone');
+    assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-event-seq').length, 0, 'the pill sequence blocks are gone');
 
-    // 时间线视觉还原：左块两行（头像+名字 / meta）、48px 行高、家族色事件点、顶部计数。
+    // 方块位置：按事件槽位排（32px 一槽），同一泳道内随事件顺序递增。
+    for (const lane of [lanes[0], lanes[1]]) {
+      const lefts = findNodes([lane], (node) => node.props?.['data-cabinet-timeline-event-kind'] !== undefined).map((node) => parseFloat(node.props.style.left));
+      for (let i = 1; i < lefts.length; i += 1) {
+        assert.ok(lefts[i] > lefts[i - 1], 'square X positions follow the event slots: ' + JSON.stringify(lefts));
+      }
+    }
+
+    // 竖线图层：委派与投递从发送方泳道中心画到方块，办结不画线。
+    const arrows = nodesOf(tlView.tree, 'data-cabinet-timeline-arrows')[0];
+    assert.ok(arrows, 'the SVG overlay renders');
+    assert.equal(arrows.props.style.left, 194, 'the overlay starts at the lane-head edge');
+    assert.equal(arrows.props.style.top, 42, 'the overlay top aligns with the lane area');
+    assert.equal(arrows.props.height, 130, 'two lanes anchor at laneHeight 65, got ' + arrows.props.height);
+    assert.equal(findNodes([arrows], (node) => node.type === 'g').length, 2, 'delegation and relay draw a drop line; settled draws none');
+
+    // 泳道与左块：64px 行高、头像、名字、meta 计数、顶部计数行。
     const head0 = findNodes([lanes[0]], (node) => node.props?.['data-cabinet-timeline-lane-head'] !== undefined)[0];
     assert.ok(head0, 'the lane renders its head block (data-cabinet-timeline-lane-head)');
     assert.ok(findNodes([head0], (node) => node.type === 'img' || (typeof node.type === 'function' && node.type.name === 'Avatar')).length >= 1, 'the head block carries the avatar');
@@ -2840,34 +2882,535 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     const meta0 = findNodes([lanes[0]], (node) => node.props?.['data-cabinet-timeline-lane-meta'] !== undefined)[0];
     assert.ok(meta0, 'the head block carries the meta line (data-cabinet-timeline-lane-meta)');
     assert.ok(flatText(meta0).includes('个任务') && flatText(meta0).includes('个事件'), 'meta counts tasks and events, got: ' + JSON.stringify(flatText(meta0)));
-    assert.equal(lanes[0].props.style.height, 48, 'lane rows compress to 48px');
+    assert.ok(flatText(meta0).length > 0, 'lane meta text is non-empty before the money check, got: ' + JSON.stringify(flatText(meta0)));
+    assert.ok(flatText(meta0).indexOf('¥') === -1, 'no money shows in the lane meta, got: ' + JSON.stringify(flatText(meta0)));
+    assert.equal(lanes[0].props.style.minHeight, 64, 'lane rows are 64px tall, got ' + lanes[0].props.style.minHeight);
     assert.ok(typeof lanes[0].props.style.borderBottom === 'string' && lanes[0].props.style.borderBottom.includes('1px'), 'lanes keep a 1px separator');
     const countNode = nodesOf(tlView.tree, 'data-cabinet-timeline-count')[0];
     assert.ok(countNode, 'the timeline shows its count row (data-cabinet-timeline-count)');
     assert.ok(flatText(countNode).includes('条泳道'), 'count row reads N 条泳道, got: ' + JSON.stringify(flatText(countNode)));
-    const leadHue = events[0].props.style.background;
-    assert.ok(typeof leadHue === 'string' && leadHue.indexOf('hsl(') === 0, 'events carry the family hue background, got: ' + leadHue);
-    assert.notEqual(leadHue, events[3].props.style.background, 'different lanes use different family hues: ' + leadHue + ' vs ' + events[3].props.style.background);
-    assert.ok(nodesOf(tlView.tree, 'data-cabinet-timeline-stem').length === 6, 'each event draws a stem down to the baseline');
-    // X 位置随时间单调递增：每个泳道内，事件按时间排序，left% 严格递增。
-    for (const lane of lanes) {
-      const laneEvents = findNodes([lane], (node) => node.props?.['data-cabinet-timeline-event'] !== undefined);
-      const lefts = laneEvents.map((node) => parseFloat(node.props.style.left));
-      assert.equal(lefts.length, 3, 'the lane keeps its three events');
-      for (let i = 1; i < lefts.length; i += 1) {
-        assert.ok(lefts[i] > lefts[i - 1], 'event X positions increase with time in ' + lane.props['data-cabinet-timeline-lane'] + ': ' + JSON.stringify(lefts));
-      }
+
+    // 任务编号轨道：绝对定位到开工那一刻的事件槽位，前置属主色点，左列写「团队任务」。
+    const track = nodesOf(tlView.tree, 'data-cabinet-timeline-task-track')[0];
+    assert.ok(track, 'the task number track renders');
+    assert.ok(flatText(track).includes('团队任务'), 'the track left column reads 团队任务, got: ' + JSON.stringify(flatText(track)));
+    const chip = nodesOf(tlView.tree, 'data-cabinet-timeline-task-chip')[0];
+    assert.ok(chip, 'the in-progress task gets a chip');
+    assert.equal(chip.props['data-cabinet-timeline-task-chip'], '7', 'the chip carries its task id');
+    assert.ok(flatText(chip).includes('7'), 'the chip renders the task number, got: ' + JSON.stringify(flatText(chip)));
+    assert.ok(typeof chip.props.style.left === 'string' && /px$/.test(chip.props.style.left), 'the chip is absolutely positioned in the event slots, got ' + chip.props.style.left);
+    // 槽位值 = xOfIndex(i) - 15，xOfIndex(i) = 16 + i*32 + 16；i = 脉冲轴上早于
+    // 开工时刻(1600)的事件数。脉冲轴只收委派(2000)/投递(4000)/办结(5000)，
+    // 普通消息与 team/task 不上轴（见 fixture 注释）。
+    const chipExpectedIndex = [2000, 4000, 5000].filter((time) => time < 1600).length;
+    assert.equal(chip.props.style.left, 16 + chipExpectedIndex * 32 + 32 / 2 - 15 + 'px', 'chip sits exactly on the 开工 slot (xOfIndex - 15), got ' + chip.props.style.left);
+
+    // 工具条：搜索与最早/最新在位；状态存 panelRef，不进条件分支 hooks。
+    assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-toolbar').length, 1, 'the timeline toolbar renders');
+    assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-search').length, 1, 'the lane search input renders');
+    assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-load-older').length + nodesOf(tlView.tree, 'data-cabinet-timeline-all-loaded').length, 1, 'the load-older state is explicit, never silent');
+    // ── task-108 复审回归1：翻页回调生命周期（入口/活绑定/await 后三道闸、切首辅清空、released 拒绝）──
+    sources['lead-session'].setHasMore(true);
+    const pagerView = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const pagerButton = nodesOf(pagerView.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(pagerButton, 'hasMore 的 lead 记录渲染「可加载更早」按钮');
+    const groupState = groupSlots.map((slot) => slot && slot.current)
+      .find((candidate) => candidate && candidate.records && typeof candidate.records.get === 'function' && candidate.views && typeof candidate.views.get === 'function');
+    assert.ok(groupState, '组状态可从持久 ref 槽读取');
+    const oldAction = groupState.loadOlder;
+    assert.equal(typeof oldAction, 'function', '时间线就绪后 state.loadOlder 已挂上回调');
+    const pageBefore = loadOlderCalls.length;
+    pagerButton.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, pageBefore + 1, '未释放时点击「可加载更早」恰好调一次 session.loadOlder（底层计数），got ' + JSON.stringify(loadOlderCalls));
+    groupRender({ activeTab: 'timeline', team: tlTeam, parentSessionIdHint: 'm-works' });
+    assert.equal(groupState.loadOlder ?? null, null, '切首辅后旧回调从 state.loadOlder 清空');
+    const rejectBefore = loadOlderCalls.length;
+    await oldAction();
+    assert.equal(loadOlderCalls.length, rejectBefore, 'released 引用再发起翻页被拒，不触 session.loadOlder');
+    sources['lead-session'].setHasMore(false);
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // ── task-108 复审回归2（task-118 改写）：委派只在共同 delegationId 时合并——
+    // 无 ID 的两条独立委派都保留；同 ID 的 catalog+roster 两条记录合成一条；不同 ID 不并 ──
+    sources['m-quiet'] = makeSource([
+      durable('assistant/message', 1, 6000, { message: { role: 'assistant', content: [{ type: 'text', text: '静' }] } }),
+      // F1：quiet 靠自己折叠里的投递脉冲（收件人=quiet）保泳道；lead 源随后被还原，不能依赖它。
+      durable('user/message', 2, 6500, { role: 'user', content: [{ type: 'text', text: '投给静' }], source: { kind: 'agent-message', senderSessionId: 'lead-session', senderName: 'lead' } })
+    ]);
+    const leadWindow = sources['lead-session'].getSnapshot().entries;
+    // works 臂：10000(catalog) 与 10500(roster) 是同对会话相隔 500ms 的两条独立委派、
+    // 都无 ID → 都保留；lead 臂 14000(catalog)+14500(roster) 同 delegationId d-1 → 合成
+    // 一条；17000(d-2)/17500(d-3) 不同 ID → 不合并。
+    // ── task-142（维护者 12-04 12:19）：用真实宿主事件形状验证三件事 ──
+    // 权威关联 ID = 子会话 id：subagent/catalog 的 childId 与 team/member 的
+    // member.id 是同一个 SessionId（dsh-subagent/lib/index.js:807-820 与
+    // dsh-experimental-agent-team/lib/types/types.d.ts:33）。不是时间窗。
+    // A) catalog{version:0,childId:'m-works',childCreatedAt,mode,label} +
+    //    team/member{version:2,teamId,member:{id:'m-works',...}} → 同一子会话 id，方块计数 1。
+    // B) 同一对成员（lead→probe-mate）连续两次委派，childId 不同（m-probe-2 / m-probe-3），
+    //    相隔 500ms → 两颗都在（时间窗启发式会把它们误并，这里必须都保留）。
+    //    真实形状：两条 catalog 落在首辅日志，各自 member 入册事件紧随其后。
+    // C) catalog 的 label 为空串 → 仍产出一颗（缺标题不丢）。
+    const savedLeadEntries = sources['lead-session'].getSnapshot().entries;
+    const savedProbeSource = sources['m-probe'];
+    sources['m-probe'] = makeSource([
+      durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })
+    ]);
+    // 断言窗口全新（不含任何 fixture 历史），断言完立刻还原，不污染回归用例。
+    sources['lead-session'] = makeSource([
+      // A) 同一子会话 id c-1：真实形状 catalog.childId === member.id（= 名册成员 m-probe），两条只画一颗。
+      durable('subagent/catalog', 7, 10000, { version: 0, childId: 'm-probe', childCreatedAt: 10000, mode: 'spawn', label: '写测试' }),
+      durable('team/member', 8, 10100, { version: 2, teamId: 't-1', member: { id: 'm-probe', name: '写测试', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      // B) 同一对成员连续两次委派，childId 不同（m-dali-2 / m-dali-3），相隔 500ms → 两颗都在。
+      durable('subagent/catalog', 9, 11000, { version: 0, childId: 'm-probe-2', childCreatedAt: 11000, mode: 'spawn', label: '第二次委派' }),
+      durable('team/member', 10, 11500, { version: 2, teamId: 't-1', member: { id: 'm-probe-2', name: '第二次委派', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      durable('subagent/catalog', 11, 11500, { version: 0, childId: 'm-probe-3', childCreatedAt: 11500, mode: 'spawn', label: '第三次委派' }),
+      durable('team/member', 12, 11600, { version: 2, teamId: 't-1', member: { id: 'm-probe-3', name: '第三次委派', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      durable('subagent/catalog', 16, 12000, { version: 0, childId: 'm-probe-4', childCreatedAt: 12000, mode: 'spawn', label: '' }),
+      durable('team/member', 17, 12100, { version: 2, teamId: 't-1', member: { id: 'm-probe-4', name: '', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      // keep the lead lane alive (laneHasWork) so lead's own delegation squares can render
+      durable('user/message', 13, 12500, { role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user', rpcId: 'rpc-real' } })
+    ]);
+    const tlProbe = { members: [
+      { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'm-probe', name: 'probe-mate', role: 'mate', phase: 'active' },
+      { id: 'm-probe-2', name: 'probe-2', role: 'mate', phase: 'active' },
+      { id: 'm-probe-3', name: 'probe-3', role: 'mate', phase: 'active' },
+      { id: 'm-probe-4', name: 'probe-4', role: 'mate', phase: 'active' }
+    ], tasks: [] };
+    // 每个子会话有自己的日志源，泳道带一条消息保证第一帧就活。
+    sources['m-probe-2'] = makeSource([durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['m-probe-3'] = makeSource([durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['m-probe-4'] = makeSource([durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    groupRender({ activeTab: 'timeline', team: tlProbe });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const realShapeView = groupRender({ activeTab: 'timeline', team: tlProbe });
+    const realSquares = nodesOf(realShapeView.tree, 'data-cabinet-timeline-event-kind')
+      .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'delegation');
+    // A) 同一子会话 id 的两条记录只画一颗
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 10000).length, 1,
+      'A: 同 childId/member.id 的 catalog+member 合成一颗（10000），got ' + realSquares.length);
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 10100).length, 0,
+      'A: 10100 的第二条被合并，不画第二颗');
+    // B) 不同 childId、相隔 500ms 的两次独立委派都保留
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 11000).length, 1, 'B: 11000(c-2) 在场');
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 11500).length, 1, 'B: 11500(c-3) 在场，相隔 500ms 不合并');
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 11600).length, 0, 'B: 11600 的 member 入册与 11500 同 id 被合并');
+    // C) label 空串仍产出一颗
+    // C) label 空串：折叠行仍产出（缺标题不丢），渲染层因 text 为空不画方块——
+    //    两层各断言一次，防止「因空标题被过滤」的回归。
+    const cFoldAll = client.groupChatFold(sources['lead-session'].getSnapshot().entries).rows;
+    const cFoldRows = cFoldAll.filter((r) => r.kind === 'delegation' && r.time === 12000);
+    assert.equal(cFoldRows.length, 1, 'C: label 空串的委派仍产出一条 delegation 行（缺标题不丢），got ' + cFoldRows.length);
+    assert.equal(cFoldRows[0].to, 'm-probe-4', 'C: the row keeps its child session target');
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 12000).length, 1, 'C: label 空串的委派仍产出一颗方块（缺标题不丢）');
+    // A/B/C 的 4 颗全在场，且没有多余方块
+    assert.equal(realSquares.length, 4, 'A 合成一颗 + B 两颗 + C 一颗共 4 颗，got ' + realSquares.length + ' times=' + JSON.stringify(realSquares.map((node) => Number(node.props['data-cabinet-timeline-event-time']))));
+    // 还原 lead 源到回归用例的 lead-window 与 probe 源（后续断言依赖它们）。
+    sources['lead-session'] = makeSource(leadWindow);
+    sources['m-probe'] = savedProbeSource;
+    delete sources['m-probe-2'];
+    delete sources['m-probe-3'];
+    delete sources['m-probe-4'];
+
+    // ── 合成 delegationId 的既有回归（无 ID 不合并 / 同 ID 合并 / 不同 ID 各留）──
+    // 这些用例的 childId 指向 tlTeam 成员（m-works / lead-session），换回 tlTeam 渲染。
+    const tlSynth = { members: [
+      { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'm-works', name: 'works', role: 'mate', phase: 'active' },
+      { id: 'm-works-a', name: 'works-a', role: 'mate', phase: 'active' },
+      { id: 'm-works-b', name: 'works-b', role: 'mate', phase: 'active' },
+      { id: 'm-quiet', name: 'quiet', role: 'mate', phase: 'active' }
+    ], tasks: [{ id: '7', subject: '时间线联动任务', status: 'in_progress', ownerName: 'works' }] };
+    // 每个新子会话带一条消息，保证泳道第一帧就活（laneHasWork）。
+    sources['m-works-a'] = makeSource([durable('assistant/message', 1, 9900, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['m-works-b'] = makeSource([durable('assistant/message', 1, 9900, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['lead-session'] = makeSource(leadWindow.concat([
+      // 无 ID 不合并：两条独立委派 childId 不同（m-works-a / m-works-b），都保留。
+      durable('subagent/catalog', 7, 10000, { childId: 'm-works-a', childCreatedAt: 10000, label: 'works-a' }),
+      durable('team/member', 8, 10500, { member: { id: 'm-works-b', name: 'works' } }),
+      // 同子会话 id：14000(catalog)+14500(member) 都指向 lead-session → 合成一条（保留最早 14000）。
+      durable('subagent/catalog', 9, 14000, { childId: 'lead-session', childCreatedAt: 14000, label: 'lead-a' }),
+      durable('team/member', 10, 14500, { member: { id: 'lead-session', name: 'lead' } }),
+      // 不同子会话 id：17000(c-lead-2)/17500(c-lead-3) → 不合并，各留一条。
+      durable('team/member', 12, 17000, { member: { id: 'c-lead-2', name: 'lead-2' } }),
+      durable('subagent/catalog', 11, 17500, { childId: 'c-lead-3', childCreatedAt: 17500, label: 'lead-b' })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlSynth });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const dedupSettled = groupRender({ activeTab: 'timeline', team: tlSynth });
+    const delegationSquares = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-event-kind')
+      .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'delegation');
+    const toWorks = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works');
+    const toWorksA = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works-a');
+    const toWorksB = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works-b');
+    const toLead = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'lead-session');
+    // works 臂：fixture 2000（m-works）+ 10000（m-works-a）+ 10500（m-works-b）
+    // 三条 childId 各不相同 → 全部保留（去重键=子会话 id，无相同 id 不合并）。
+    assert.equal(toWorks.length, 1, 'fixture m-works 方块保留，got ' + toWorks.length);
+    assert.equal(toWorksA.length, 1, '独立 childId m-works-a 保留，got ' + toWorksA.length);
+    assert.equal(toWorksB.length, 1, '独立 childId m-works-b 保留，got ' + toWorksB.length);
+    // lead 臂：14000+14500 同子会话 id 合成一条（保留最早 14000）；14500 不再画。
+    assert.equal(toLead.length, 1, '同子会话 id 合成一条 → lead 1 条，got ' + toLead.length);
+    assert.equal(delegationSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 14500).length, 0, '14500 与 14000 同 id 被合并');
+    // 不同子会话 id 的两条：fold 层各留一条（渲染需泳道，A/B 真实形状用例已覆盖渲染层）。
+    const leadFoldRows = client.groupChatFold(sources['lead-session'].getSnapshot().entries).rows.filter((r) => r.kind === 'delegation' && (r.to === 'c-lead-2' || r.to === 'c-lead-3'));
+    assert.equal(leadFoldRows.length, 2, '不同子会话 id 的两条独立委派都保留，got ' + leadFoldRows.length);
+    // 名册内委派方块：fixture 2000(m-works) + 10000(m-works-a) + 10500(m-works-b) + 14000(lead 合并活口) = 4。
+    // c-lead-2/c-lead-3 不在 tlSynth 名册 → 无泳道不画方块（渲染层由真实形状用例 A/B 覆盖）。
+    assert.equal(delegationSquares.length, 4, '去重后名册内委派方块共 4 条，got ' + delegationSquares.length + ' times=' + JSON.stringify(delegationSquares.map((node) => [node.props['data-cabinet-timeline-event-time'], node.props['data-cabinet-timeline-event-to']])));
+    // 存活槽位断言：每条活口各占其槽（方块 left = 21 + 32×槽位）。
+    const keptPulseTimes = [2000, 4000, 5000, 6500, 10000, 10500, 14000];
+    const slotLeft = (time) => (21 + 32 * keptPulseTimes.indexOf(time)) + 'px';
+    const squareAt = (time) => delegationSquares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === time);
+    assert.ok(squareAt(10000) && squareAt(10500), '无 ID 的两条独立委派都在场');
+    assert.equal(squareAt(10000).props.style.left, slotLeft(10000), '10000 占其槽位, got ' + squareAt(10000).props.style.left);
+    assert.equal(squareAt(10500).props.style.left, slotLeft(10500), '10500 占其槽位, got ' + squareAt(10500).props.style.left);
+    assert.ok(squareAt(14000), '同 delegationId 合并的活口 14000 在场');
+    assert.equal(delegationSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 14500).length, 0, '14500 与 14000 同 ID 被合并，不应有方块');
+    assert.ok(!squareAt(17000) && !squareAt(17500), 'c-lead-2/c-lead-3 不在名册 → 不画方块（fold 层已断言两条都保留）');
+
+    // ── task-108 复审回归3：搜索前后同色（allLanes 稳定下标），普通成员不变首辅蓝 ──
+    const laneIds3 = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
+    assert.deepEqual(laneIds3, ['lead-session', 'm-works', 'm-works-a', 'm-works-b', 'm-quiet'], '泳道齐渲染（含 task-142 新增子会话），got ' + JSON.stringify(laneIds3));
+    const ringOfLane = (tree, laneId) => {
+      const lane = nodesOf(tree, 'data-cabinet-timeline-lane').find((node) => node.props['data-cabinet-timeline-lane'] === laneId);
+      if (!lane) return undefined;
+      const avatar = findNodes([lane], (node) => (typeof node.type === 'function' && node.type.name === 'Avatar' && typeof node.props?.ring === 'string')
+        || (node.type === 'img' && typeof node.props?.style?.boxShadow === 'string' && node.props.style.boxShadow.includes('hsl(')))[0];
+      if (!avatar) return undefined;
+      return typeof avatar.props.ring === 'string' ? avatar.props.ring : avatar.props.style.boxShadow.replace('0 0 0 2px ', '');
+    };
+    const leadRing0 = ringOfLane(dedupSettled.tree, 'lead-session');
+    const worksRing0 = ringOfLane(dedupSettled.tree, 'm-works');
+    const quietRing0 = ringOfLane(dedupSettled.tree, 'm-quiet');
+    assert.equal(leadRing0, 'hsl(217 91% 60%)', '首辅固定蓝，got ' + leadRing0);
+    assert.equal(worksRing0, 'hsl(138 58% 52%)', '搜索前 works 成员色，got ' + worksRing0);
+    assert.ok(typeof quietRing0 === 'string' && quietRing0.indexOf('hsl(') === 0, '三成员各有色值，quiet got ' + quietRing0);
+    const searchInput = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-search')[0];
+    assert.ok(searchInput, '时间线搜索框在位');
+    searchInput.props.onInput({ target: { value: 'works' } });
+    const colorFiltered = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const worksRing1 = ringOfLane(colorFiltered.tree, 'm-works');
+    assert.equal(worksRing1, worksRing0, '搜索后同一成员颜色不变，got ' + worksRing1 + ' vs ' + worksRing0);
+    assert.notEqual(worksRing1, 'hsl(217 91% 60%)', '普通成员搜索后不得变成首辅蓝，got ' + worksRing1);
+    const hitNode = nodesOf(colorFiltered.tree, 'data-cabinet-timeline-hit')[0];
+    assert.ok(hitNode && flatText(hitNode).includes('1/3'), '命中计数按 allLanes 总数口径显示 1/3，got ' + (hitNode ? flatText(hitNode) : 'missing'));
+    // F2/F3：搜索只作用于渲染——works-only 下入向委派方块（lead→works）必须仍在。
+    const f3Lanes = nodesOf(colorFiltered.tree, 'data-cabinet-timeline-lane');
+    const f3WorksLane = f3Lanes.find((node) => node.props['data-cabinet-timeline-lane'] === 'm-works');
+    assert.ok(f3WorksLane, 'F3 works-only 下 works 泳道仍在');
+    const f3Inbound = findNodes([f3WorksLane], (node) => node.props?.['data-cabinet-timeline-event-kind'] === 'delegation' && node.props['data-cabinet-timeline-event-to'] === 'm-works');
+    assert.ok(f3Inbound.length >= 1, 'F3 搜索只作用于渲染：入向委派方块仍在，got ' + f3Inbound.length);
+    // F3 复核-高：搜索态下推新事件使 allLanes fold 变化 → 缓存必须重建；重建后入向
+    // 委派方块仍在（收集源退回 lanes 时此处必红）。
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('assistant/message', 40, 3400, { message: { role: 'assistant', content: [{ type: 'text', text: '缓存失效探针' }] } })
+    ]));
+    // mock 的 eventSource.subscribe 是空操作：翻一次首辅再翻回，强制 record 重建并用
+    // 含探针的新快照折叠，缓存才会真失效（否则反向验证改回 lanes 也不会红）。
+    groupRender({ activeTab: 'timeline', team: tlTeam, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f3View2 = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f3WorksLane2 = nodesOf(f3View2.tree, 'data-cabinet-timeline-lane').find((node) => node.props['data-cabinet-timeline-lane'] === 'm-works');
+    assert.ok(f3WorksLane2, 'F3 推事件后 works 泳道仍在（搜索态）');
+    const f3Inbound2 = findNodes([f3WorksLane2], (node) => node.props?.['data-cabinet-timeline-event-kind'] === 'delegation' && node.props['data-cabinet-timeline-event-to'] === 'm-works');
+    assert.ok(f3Inbound2.length >= 1, 'F3 缓存失效重建后入向委派方块仍在，got ' + f3Inbound2.length);
+    nodesOf(colorFiltered.tree, 'data-cabinet-timeline-search')[0].props.onInput({ target: { value: '' } });
+    sources['lead-session'].push(leadWindow);
+    // ── task-110 a①：lead 未绑定（sessionId 为空）→ lead 不入列，works 排在 allLanes
+    // 首位不得被染成首辅蓝；lead 身份存在但排后的乱序由 colorIndexOf 的 id 判定分支
+    // 保证（默认会话另断言 lead 是首辅蓝）。字面单渲染 [works,lead] 不可构造：
+    // chatMembers 恒把 lead 先入列 ──
+    const tlTeamLeadLast = { ...tlTeam, members: [
+      { id: 'm-works', name: 'works', role: 'mate', phase: 'active' },
+      { id: 'm-quiet', name: 'quiet', role: 'mate', phase: 'active' },
+      { id: 'lead-session', name: 'lead', role: 'mate', phase: 'active' }
+    ] };
+    groupRender({ activeTab: 'timeline', team: tlTeamLeadLast, sessionId: '' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const leadLastView = groupRender({ activeTab: 'timeline', team: tlTeamLeadLast, sessionId: '' });
+    const leadLastIds = nodesOf(leadLastView.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
+    assert.deepEqual(leadLastIds, ['m-works', 'm-quiet', 'lead-session'], 'lead 不在首位：works 排在 lead 前，got ' + JSON.stringify(leadLastIds));
+    const leadLastWorksRing = ringOfLane(leadLastView.tree, 'm-works');
+    assert.notEqual(leadLastWorksRing, 'hsl(217 91% 60%)', 'lead 不在首位时 works 不得是首辅蓝，got ' + leadLastWorksRing);
+    assert.equal(leadLastWorksRing, worksRing0, 'lead 不在首位时 works 仍是家族色，got ' + leadLastWorksRing);
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const leadDefaultView = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const leadDefaultRing = ringOfLane(leadDefaultView.tree, 'lead-session');
+    assert.equal(leadDefaultRing, 'hsl(217 91% 60%)', 'lead 是首辅蓝（默认会话），got ' + leadDefaultRing);
+
+    // ── task-110 a②：搜索只剩 works 时仍是它原来的色 ──
+    const a2Input = nodesOf(leadDefaultView.tree, 'data-cabinet-timeline-search')[0];
+    assert.ok(a2Input, 'a② 搜索框在位');
+    a2Input.props.onInput({ target: { value: 'works' } });
+    const a2View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const a2Ring = ringOfLane(a2View.tree, 'm-works');
+    assert.equal(a2Ring, worksRing0, '搜索只剩 works 时仍是原色，got ' + a2Ring + ' vs ' + worksRing0);
+    assert.notEqual(a2Ring, 'hsl(217 91% 60%)', '搜索只剩 works 不得变首辅蓝，got ' + a2Ring);
+    nodesOf(a2View.tree, 'data-cabinet-timeline-search')[0].props.onInput({ target: { value: '' } });
+
+
+    // ── task-113 F13：任务 chip 起点放两脉冲之间 → 按下一脉冲的槽位定位；
+    // 同一任务更晚的 in_progress 不移动 chip（仍按首次开工） ──
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/task', 20, 5500, { task: { id: '77', subject: '槽位任务', status: 'in_progress', ownerId: 'm-works' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f13View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f13Squares = nodesOf(f13View.tree, 'data-cabinet-timeline-event-kind');
+    const sq5000 = f13Squares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === 5000);
+    const sq6500 = f13Squares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === 6500);
+    assert.ok(sq5000 && sq6500, 'F13 相邻两脉冲方块在位');
+    const chip77 = nodesOf(f13View.tree, 'data-cabinet-timeline-task-chip').find((node) => node.props['data-cabinet-timeline-task-chip'] === '77');
+    assert.ok(chip77, 'F13 任务77 有 chip');
+    const f13Expected = (parseFloat(sq6500.props.style.left) - 4) + 'px';
+    assert.equal(chip77.props.style.left, f13Expected, 'F13 起点在两脉冲之间 → 落 6500 的槽位（方块 left-4），got ' + chip77.props.style.left + ' vs ' + f13Expected);
+    const chip77Left = chip77.props.style.left;
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/task', 21, 9000, { task: { id: '77', subject: '槽位任务', status: 'in_progress', ownerId: 'm-works' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f13View2 = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const chips77 = nodesOf(f13View2.tree, 'data-cabinet-timeline-task-chip').filter((node) => node.props['data-cabinet-timeline-task-chip'] === '77');
+    assert.equal(chips77.length, 1, 'F13 同一任务只出一个 chip，got ' + chips77.length);
+    assert.equal(chips77[0].props.style.left, chip77Left, 'F13 更晚 in_progress 不移动 chip，got ' + chips77[0].props.style.left + ' vs ' + chip77Left);
+
+    // ── task-113 F1：泳道归属按「收件人脉冲 / 可见边发送方 / 任务跨度」，不用 groupRows ──
+    sources['m-spark'] = makeSource([]);
+    sources['m-chatter'] = makeSource([durable('assistant/message', 1, 26000, { message: { role: 'assistant', content: [{ type: 'text', text: '闲聊一句' }] } })]);
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/member', 22, 26500, { member: { id: 'm-spark', name: 'spark' } })
+    ]));
+    const f1Team = { members: [
+      { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'm-spark', name: 'spark', role: 'mate', phase: 'active' },
+      { id: 'm-chatter', name: 'chatter', role: 'mate', phase: 'active' }
+    ], tasks: [] };
+    groupRender({ activeTab: 'timeline', team: f1Team });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f1View = groupRender({ activeTab: 'timeline', team: f1Team });
+    const f1Lanes = nodesOf(f1View.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
+    assert.deepEqual(f1Lanes, ['lead-session', 'm-spark'], 'F1 纯聊天 chatter 不占泳道、纯脉冲收件人 spark 有泳道，got ' + JSON.stringify(f1Lanes));
+    const f1SparkLane = nodesOf(f1View.tree, 'data-cabinet-timeline-lane').find((node) => node.props['data-cabinet-timeline-lane'] === 'm-spark');
+    const f1SparkMeta = findNodes([f1SparkLane], (node) => node.props?.['data-cabinet-timeline-lane-meta'] !== undefined)[0];
+    assert.ok(flatText(f1SparkMeta).indexOf('1 个事件') !== -1, 'F1 泳道事件计数用收件人脉冲数，got: ' + JSON.stringify(flatText(f1SparkMeta)));
+
+    // ── task-113 F9：pulseOf 必须要求 row.pulse===true，普通输入仅 senderName 命中不算 relay ──
+    sources['m-works'].push(sources['m-works'].getSnapshot().entries.concat([
+      durable('user/message', 99, 27000, { role: 'user', content: [{ type: 'text', text: '伪装投递' }], source: { kind: 'user', rpcId: 'r-fake', senderName: 'lead' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f9View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f9Fake = nodesOf(f9View.tree, 'data-cabinet-timeline-event-kind').filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 27000);
+    assert.equal(f9Fake.length, 0, 'F9 senderName 命中但非 pulse 行不产 relay 方块，got ' + f9Fake.length);
+
+    // ── task-115 F5：最早/最新直接滚动已存假节点；轴宽变化时 latest 再跟随 ──
+    const f5Render = () => groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f5View0 = f5Render();
+    const f5Container = nodesOf(f5View0.tree, 'data-cabinet-timeline')[0];
+    assert.ok(f5Container && typeof f5Container.props.ref === 'function', 'F5 时间线容器带 ref 回调');
+    const f5Node = { scrollLeft: 0, scrollWidth: 1000 };
+    f5Container.props.ref(f5Node); // 模拟 React 挂载 inline ref：默认 latest 钉最右
+    assert.equal(f5Node.scrollLeft, 1000, 'F5 挂载时 latest 钉到 scrollWidth, got ' + f5Node.scrollLeft);
+    const f5Earliest = nodesOf(f5View0.tree, 'data-cabinet-timeline-earliest')[0];
+    assert.ok(f5Earliest, 'F5 最早按钮在位');
+    f5Earliest.props.onClick();
+    assert.equal(f5Node.scrollLeft, 0, 'F5 点最早直接滚到 0（不是只改 anchor）, got ' + f5Node.scrollLeft);
+    const f5View1 = f5Render();
+    const f5Latest = nodesOf(f5View1.tree, 'data-cabinet-timeline-latest')[0];
+    assert.ok(f5Latest, 'F5 最新按钮在位');
+    f5Latest.props.onClick();
+    assert.equal(f5Node.scrollLeft, 1000, 'F5 点最新滚到 scrollWidth, got ' + f5Node.scrollLeft);
+    // 轴宽变化：axisWidth 有 420 地板（16+len*32+16 ≤ 420 即 len ≤ 12 时贴地板），
+    // 补 12 条办结脉冲必过地板；node.scrollWidth 模拟变宽，重挂 ref 时 latest 再跟随。
+    const f5Settled = [];
+    for (let i = 0; i < 12; i += 1) {
+      f5Settled.push(durable('user/message', 42 + i, 31000 + i * 4000, { role: 'user', content: [{ type: 'text', text: '办结' + i }], source: { kind: 'subagent-settled', senderSessionId: 'm-works' } }));
     }
-    // 方块数字：有任务号写任务号；没有任务号写该行序号。
-    const leadEvents = findNodes([lanes[0]], (node) => node.props?.['data-cabinet-timeline-event'] !== undefined);
-    assert.equal(leadEvents[0].props['data-cabinet-timeline-event-task'], '7', 'the first event carries its task id');
-    assert.ok(flatText(leadEvents[0]).includes('7'), 'the block renders the task number, got: ' + JSON.stringify(flatText(leadEvents[0])));
-    assert.equal(leadEvents[2].props['data-cabinet-timeline-event-task'], undefined, 'an event without a task has no task attr');
-    assert.equal(flatText(leadEvents[2]), String(leadEvents[2].props['data-cabinet-timeline-event-seq']), 'an event without a task shows its sequence number, got: ' + JSON.stringify(flatText(leadEvents[2])));
-    const worksEvents = findNodes([lanes[1]], (node) => node.props?.['data-cabinet-timeline-event'] !== undefined);
-    for (const eventNode of worksEvents) {
-      assert.ok(flatText(eventNode).length > 0, 'every taskless block still shows its sequence number, got: ' + JSON.stringify(flatText(eventNode)));
-    }
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat(f5Settled));
+    // mock 的 eventSource.subscribe 是空操作：折叠只在 record 重建（effect 重跑 + ready）
+    // 时刷新。翻一次首辅再翻回，强制用新快照重建 fold，脉冲缓存才会真失效。
+    groupRender({ activeTab: 'timeline', team: tlTeam, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    f5Node.scrollWidth = 1200;
+    const f5View2 = f5Render();
+    const f5Container2 = nodesOf(f5View2.tree, 'data-cabinet-timeline')[0];
+    const f5AxisOf = (v) => { const inner = nodesOf(v.tree, 'data-cabinet-timeline-inner')[0]; return inner ? inner.props.style.minWidth : 0; };
+    assert.notEqual(f5AxisOf(f5View2), f5AxisOf(f5View0), 'F5 前置：推脉冲后轴宽必须变宽（否则跟随断言无意义）, ' + f5AxisOf(f5View0) + ' → ' + f5AxisOf(f5View2));
+    f5Container2.props.ref(f5Node); // React 对 inline ref 每帧重挂
+    assert.equal(f5Node.scrollLeft, 1200, 'F5 轴宽变化后 latest 再跟随到新 scrollWidth, got ' + f5Node.scrollLeft);
+
+    // ── task-115 F6：同槽两个 in_progress 任务——chip 都在、top 互不相同、轨道高度随层数增长 ──
+    // 单层口径：所有槽都只有一个 chip 时轨道必须仍是 26（防把单层公式改坏不被发现）。
+    const f6Base = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f6BaseTrack = nodesOf(f6Base.tree, 'data-cabinet-timeline-task-track')[0];
+    assert.ok(f6BaseTrack, 'F6 基线任务轨在位');
+    assert.equal(f6BaseTrack.props.style.height, 26, 'F6 单层轨道高度仍为 26, got ' + f6BaseTrack.props.style.height);
+    const f6BaseArrows = nodesOf(f6Base.tree, 'data-cabinet-timeline-arrows')[0];
+    assert.ok(f6BaseArrows, 'F6 单层箭头层在位');
+    assert.equal(f6BaseArrows.props.style.top, 42, 'F6 单层箭头 top42, got ' + f6BaseArrows.props.style.top);
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('team/task', 60, 60000, { task: { id: '81', subject: '同槽任务甲', status: 'in_progress', ownerId: 'm-works' } }),
+      durable('team/task', 61, 60000, { task: { id: '82', subject: '同槽任务乙', status: 'in_progress', ownerId: 'm-quiet' } })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f6View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f6Chips = nodesOf(f6View.tree, 'data-cabinet-timeline-task-chip');
+    const f6Chip81 = f6Chips.find((node) => node.props['data-cabinet-timeline-task-chip'] === '81');
+    const f6Chip82 = f6Chips.find((node) => node.props['data-cabinet-timeline-task-chip'] === '82');
+    assert.ok(f6Chip81 && f6Chip82, 'F6 同槽两个任务 chip 都在');
+    assert.notEqual(f6Chip81.props.style.top, f6Chip82.props.style.top, 'F6 同槽 chip top 互不相同, got ' + f6Chip81.props.style.top + ' vs ' + f6Chip82.props.style.top);
+    const f6Track = nodesOf(f6View.tree, 'data-cabinet-timeline-task-track')[0];
+    assert.ok(f6Track, 'F6 任务轨在位');
+    assert.equal(f6Track.props.style.height, 50, 'F6 轨道高度随 2 层增长（2+2×24=50）, got ' + f6Track.props.style.height);
+    const f6Arrows = nodesOf(f6View.tree, 'data-cabinet-timeline-arrows')[0];
+    assert.ok(f6Arrows, 'F6 两层箭头层在位');
+    assert.equal(f6Arrows.props.style.top, 66, 'F6 两层箭头 top=42+(50-26)=66, got ' + f6Arrows.props.style.top);
+
+    // ── task-113 F12/F4：deferred loader——pending 二次点击只加载一次、settle 后再点能翻页；
+    // 切首辅后迟到页不发布，新首辅仍保有翻页动作 ──
+    const f12State = () => groupSlots.map((slot) => slot && slot.current)
+      .find((candidate) => candidate && candidate.records && typeof candidate.records.get === 'function' && candidate.views && typeof candidate.views.get === 'function');
+    const f12Team = { members: [
+      { id: 'm-works', name: 'works', role: 'mate', phase: 'active' },
+      { id: 'm-quiet', name: 'quiet', role: 'mate', phase: 'active' }
+    ], tasks: [] };
+    sources['lead-session'].setHasMore(true);
+    loadOlderControl.deferred = true;
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f12View = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const f12Button = nodesOf(f12View.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(f12Button, 'F12 hasMore 的 lead 渲染加载按钮');
+    const f12Calls = loadOlderCalls.length;
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, f12Calls + 1, 'F12 首次点击发起一次加载，got ' + (loadOlderCalls.length - f12Calls));
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, f12Calls + 1, 'F4 pending 期间二次点击不再发起加载，got ' + (loadOlderCalls.length - f12Calls));
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('assistant/message', 30, 96000, { message: { role: 'assistant', content: [{ type: 'text', text: '第一页尾' }] } })
+    ]));
+    // makeSource.push 重建窗口会把 hasMore 归 false，重设以模拟「还有更早页」。
+    sources['lead-session'].setHasMore(true);
+    loadOlderControl.pending.shift().resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, f12Calls + 2, 'F12 settle 后再点能加载下一页，got ' + (loadOlderCalls.length - f12Calls));
+    loadOlderControl.pending.shift().resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // 迟到页：pending 中切首辅，resolve 更长的旧快照 → 旧 record 不发布。
+    const f12Live = f12State();
+    assert.ok(f12Live, 'F12 发现 group state');
+    const lateBefore = loadOlderCalls.length;
+    f12Button.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, lateBefore + 1, 'F12 第三次翻页发起，got ' + (loadOlderCalls.length - lateBefore));
+    const oldView = f12Live.views.get('lead-session');
+    assert.ok(oldView && typeof oldView.revision === 'number', 'F12 切换前 lead-session 视图在场');
+    sources['lead-session'].setHasMore(false);
+    groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    assert.equal(f12Live.loadOlder ?? null, null, 'F12 切首辅后旧回调清空');
+    // 切首辅重建 record：lead-session 不再在队，其视图随旧 record 退役。
+    assert.equal(f12Live.views.get('lead-session'), undefined, 'F12 切首辅后旧 lead 视图退役');
+    sources['lead-session'].push(sources['lead-session'].getSnapshot().entries.concat([
+      durable('assistant/message', 31, 97000, { message: { role: 'assistant', content: [{ type: 'text', text: '更长的旧快照' }] } })
+    ]));
+    const late = loadOlderControl.pending.shift();
+    assert.ok(late && late.id === 'lead-session', 'F12 挂起的是旧 lead 的加载，got ' + JSON.stringify(late && late.id));
+    late.resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // 迟到页若被发布，sync→foldInto 会重建 views['lead-session']；断言它保持缺席。
+    assert.equal(f12Live.views.get('lead-session'), undefined, 'F12 旧 record 不发布迟到页（视图不重建）');
+    // 新首辅仍保有翻页动作。settle 期必须让 deferred 关闭：新 lead record 的
+    // 自动补页循环若挂起，ready 续延停在 state.loadOlder 赋值之前，回调永远是空。
+    sources['m-works'].setHasMore(true);
+    loadOlderControl.deferred = false;
+    groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const f12New = groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    const f12NewButton = nodesOf(f12New.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(f12NewButton, 'F12 新首辅仍有翻页按钮');
+    loadOlderControl.deferred = true;
+    const newBefore = loadOlderCalls.length;
+    f12NewButton.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.length, newBefore + 1, 'F12 新首辅点击真加载，got ' + (loadOlderCalls.length - newBefore));
+    loadOlderControl.pending.shift().resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    loadOlderControl.deferred = false;
+    sources['lead-session'].setHasMore(false);
+    sources['m-works'].setHasMore(false);
+
+    // ── task-118①：自动补页 await 期间切首辅——旧续延不得覆盖新首辅的回调 ──
+    // A（lead-session）的自动补页挂起 → 切到没有 lead-session 的队让 B（m-works）回调
+    // 先装好 → resolve A → 断言 state.loadOlder 仍指向 B、旧视图不被复活、点击只翻 B。
+    sources['lead-session'].setHasMore(true);
+    loadOlderControl.deferred = true;
+    groupRender({ activeTab: 'timeline', team: tlTeam });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const abPendingA = loadOlderControl.pending.find((item) => item.id === 'lead-session');
+    assert.ok(abPendingA, 'A 的自动补页已挂起（pending 里有 lead-session）');
+    groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const abLive = f12State();
+    assert.ok(abLive.loadOlder && abLive.loadOlder.__record === abLive.records.get('m-works'), 'B 的回调已装好（指向 B 的 record）');
+    // resolve A 的挂起请求：旧续延必须早退——不 sync、不装回调、不复活已退役视图。
+    loadOlderControl.deferred = false;
+    abPendingA.resolve({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const abLive2 = f12State();
+    assert.ok(abLive2.loadOlder && abLive2.loadOlder.__record === abLive2.records.get('m-works'), 'resolve 后 state.loadOlder 仍指向 B 的 record');
+    assert.equal(abLive2.views.get('lead-session'), undefined, '旧续延不得复活已退役的 lead 视图（去闸必红）');
+    // 点击：只向 B 翻页，A 的 loadOlder 不再被调。
+    const abLeadBefore = loadOlderCalls.filter((id) => id === 'lead-session').length;
+    const abWorksBefore = loadOlderCalls.filter((id) => id === 'm-works').length;
+    sources['m-works'].setHasMore(true);
+    const abView = groupRender({ activeTab: 'timeline', team: f12Team, parentSessionIdHint: 'm-works' });
+    const abButton = nodesOf(abView.tree, 'data-cabinet-timeline-load-older')[0];
+    assert.ok(abButton, 'B 的翻页按钮在位');
+    loadOlderControl.deferred = true;
+    abButton.props.onClick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(loadOlderCalls.filter((id) => id === 'm-works').length, abWorksBefore + 1, '点击向 B 的会话翻页，got ' + (loadOlderCalls.filter((id) => id === 'm-works').length - abWorksBefore));
+    assert.equal(loadOlderCalls.filter((id) => id === 'lead-session').length, abLeadBefore, 'A 的 loadOlder 不再被调，got ' + loadOlderCalls.filter((id) => id === 'lead-session').length);
+    while (loadOlderControl.pending.length) loadOlderControl.pending.shift().resolve({ ok: true });
+    loadOlderControl.deferred = false;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    sources['lead-session'].setHasMore(false);
+    sources['m-works'].setHasMore(false);
+
     // 收尾：恢复默认名册。
     groupRender({ activeTab: 'roster', team: tlTeam });
     // 段尾契约：交还 persistentRefs=null，并清空本块写下的群聊布局残留槽——
