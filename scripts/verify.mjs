@@ -394,6 +394,18 @@ if (existsSync(PATCH_PATH)) {
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
 
+  // CI must actually run the distill tests: a text guard over ci.yml so that
+  // deleting the step (or the reference) turns this check red.
+  const ciPath = join(ROOT, '.github', 'workflows', 'ci.yml');
+  if (!existsSync(ciPath)) {
+    bad('ci.yml references test-distill', 'ci.yml missing');
+  } else {
+    const ciText = readFileSync(ciPath, 'utf8');
+    const hasStep = /node\s+scripts\/test-distill\.mjs/.test(ciText);
+    if (hasStep) ok('ci.yml references test-distill');
+    else bad('ci.yml references test-distill', 'no step runs node scripts/test-distill.mjs — deleting the CI step must fail here');
+  }
+
   const guards = [
     ["tool-bash disabled on win32", "disabled: !!js process.platform === 'win32'"],
     ["tool-pwsh disabled on non-win32", "disabled: !!js process.platform !== 'win32'"],
