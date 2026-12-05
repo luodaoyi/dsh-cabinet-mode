@@ -347,24 +347,29 @@ if (existsSync(PATCH_PATH)) {
     bad('22-row plugin list order', `actual: ${pluginIds.join(',')}`);
   }
 
-  // Real-host evidence (maintainer 2026-12-04): the isolated host logs prove
-  // the card/onboarding text actually reached a member prompt — keyword checks
-  // alone cannot. See task-143 evidence files under /tmp/pr48-evidence/.
-  const hostEvidenceChecks = [
-    ['path-1 new member card+onboarding', 'path1'],
-    ['path-2 missing-card report then topped-up card', 'path2'],
-  ];
-  const evidenceDir = join(ROOT, '..', 'pr48-evidence');
-  const evidenceMissing = hostEvidenceChecks.filter(([, key]) => {
-    const file = join(evidenceDir, `${key}-evidence.txt`);
-    if (!existsSync(file)) return true;
-    const text = readFileSync(file, 'utf8');
-    return key === 'path1'
-      ? !(text.includes('编制卡') && text.includes('入职包'))
-      : !(text.includes('缺卡') && text.includes('补齐七项') && text.includes('编制卡'));
-  }).map(([label]) => label);
-  if (evidenceMissing.length === 0) ok('real-host evidence: both dispatch paths captured (card + onboarding / missing-card report)');
-  else bad('real-host evidence', `missing or incomplete: ${evidenceMissing.join(', ')}`);
+  // Real-host evidence (maintainer 2026-12-04): the committed evidence file must
+  // exist with both dispatch-path sections non-empty — CI has no /tmp files, so
+  // the guard checks the in-repo excerpt instead (sanitized, host 3097).
+  const evidenceFile = join(ROOT, 'docs', 'evidence', 'cabinet-card-paths.md');
+  const evidenceProblems = [];
+  if (!existsSync(evidenceFile)) {
+    evidenceProblems.push('docs/evidence/cabinet-card-paths.md missing');
+  } else {
+    const text = readFileSync(evidenceFile, 'utf8');
+    const sections = [
+      ['path-1 new member card+onboarding', /^## 路径①[^\n]*\n([\s\S]*?)(?=^## |^# |$(?![\s\S]))/m],
+      ['path-2 missing-card report then topped-up card', /^## 路径②[^\n]*\n([\s\S]*?)(?=^## |^# |$(?![\s\S]))/m],
+    ];
+    for (const [label, re] of sections) {
+      const m = text.match(re);
+      if (!m) evidenceProblems.push(`${label}: section marker missing`);
+      else if (m[1].trim().length < 80) evidenceProblems.push(`${label}: section empty`);
+    }
+    if (!text.includes('编制卡') || !text.includes('入职包')) evidenceProblems.push('path-1 keywords 编制卡/入职包 missing');
+    if (!text.includes('缺卡七项') || !text.includes('补齐后我立即执行')) evidenceProblems.push('path-2 missing-card/top-up quotes missing');
+  }
+  if (evidenceProblems.length === 0) ok('real-host evidence: committed file has both dispatch paths (card+onboarding / missing-card report)');
+  else bad('real-host evidence', evidenceProblems.join('; '));
 
   const personaChecks = [
     ['Lead identity phrase', 'You are the Team Lead named "lead".'],
