@@ -24,7 +24,9 @@ import {
 	postExperienceJson,
 	appendExperienceJsonl,
 	sinkExperience,
-	makeExperienceDistiller
+	makeExperienceDistiller,
+	slimDistillEvent,
+	experiencePartialPath
 } from '../index.js';
 
 const ev = (type, time, data = {}) => ({ type, time, data });
@@ -338,5 +340,114 @@ await check('10) real host event signatures + dispose order does not change the 
 	}
 });
 
-assert.equal(passed, 10);
-console.log(`test-distill: ${passed}/10 PASS`);
+await check('11) unknown-owner skip is visible: warn on first skip, counter exact, ctx.set exposes counters', () => {
+	const warns = [];
+	const seen = [];
+	let exposed;
+	const handlers = {};
+	const ctx = {
+		on: (name, fn) => { seen.push(name); handlers[name] = fn; return () => { delete handlers[name]; }; },
+		set: (key, value) => { exposed = { key, value }; },
+	};
+	const dispose = makeExperienceDistiller({ ctx, config: { distill: policy() }, warn: (m) => warns.push(m) });
+	assert.equal(typeof dispose, 'function');
+	assert.ok(seen.includes('session/event') && seen.includes('session/disposed'), 'both subscriptions mounted');
+	assert.equal(exposed?.key, 'cabinet-distill', 'counters exposed under cabinet-distill');
+	assert.equal(exposed?.value?.counters, dispose.counters, 'ctx.set exposes the SAME counter object');
+	for (let i = 0; i < 3; i += 1) handlers['session/event']({ id: `plain-${i}` }, ev('turn/start', 1000 + i, { turn: 1 }));
+	assert.equal(warns.length, 1, `first skip must warn exactly once, got ${warns.length}`);
+	assert.match(warns[0], /skipped unknown-owner sessions=1/, 'first skip warns with the running count at that moment');
+	assert.match(warns[0], /ownership check no longer matches host fields/);
+	assert.equal(dispose.counters.skippedUnknownOwner, 3, 'counter exact');
+	assert.equal(dispose.counters.collected, 0, 'nothing collected');
+	// every 50 further skips warn again
+	// 3 skips already → next warn at 51 (first warn covered 1, then every +50)
+	for (let i = 0; i < 47; i += 1) handlers['session/event']({ id: `plain-x${i}` }, ev('turn/start', 2000 + i, { turn: 1 }));
+	assert.equal(warns.length, 1, 'no warn before the 50-step');
+	assert.equal(dispose.counters.skippedUnknownOwner, 50, 'counter exact before threshold');
+	handlers['session/event']({ id: 'plain-50' }, ev('turn/start', 9000, { turn: 1 }));
+	assert.equal(warns.length, 2, 'warn again at +50');
+	assert.match(warns[1], /sessions=51/, 'every-50 warn carries the count at that moment');
+	dispose();
+});
+
+await check('12) partial flush at 200 events: snapshot overwritten, disposed after full sink', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-distill-part-'));
+	process.env.DSH_HOME = home;
+	try {
+		const handlers = {};
+		let appended = 0;
+		const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
+		const dispose = makeExperienceDistiller({
+			ctx,
+			config: { distill: policy({ minTurns: 1 }) },
+			warn: () => {},
+			append: undefined,
+		});
+		const session = { id: 'part-1', agentPreset: 'cabinet' };
+		const partial = experiencePartialPath();
+		for (let i = 0; i < 199; i += 1) handlers['session/event'](session, ev('turn/start', 1000 + i, { turn: i }));
+		assert.equal(fs.existsSync(partial), false, 'no partial below threshold');
+		handlers['session/event'](session, ev('turn/start', 5000, { turn: 200 }));
+		assert.equal(fs.existsSync(partial), true, 'partial written at 200 events');
+		const snap = JSON.parse(fs.readFileSync(partial, 'utf8'));
+		assert.equal(snap.sessionId, 'part-1');
+		assert.equal(snap.turns, 200, 'snapshot is the aggregated counter, not raw events');
+		assert.equal('events' in snap, false);
+		assert.equal('_taskAt' in snap, false);
+		assert.equal('pendingCount' in snap, false, 'internal flush bookkeeping stripped');
+		// overwrite semantics: another 200 events → same single file, refreshed counters
+		for (let i = 0; i < 200; i += 1) handlers['session/event'](session, ev('turn/start', 6000 + i, { turn: i }));
+		const snap2 = JSON.parse(fs.readFileSync(partial, 'utf8'));
+		assert.equal(snap2.turns, 400, 'partial is overwritten with the fresh aggregate');
+		assert.equal(fs.readFileSync(partial, 'utf8').split('\n').length, 1, 'single-line single-file snapshot');
+		// dispose → formal sink once, then partial removed
+		handlers['session/disposed'](session);
+		await new Promise((r) => setTimeout(r, 60));
+		const jsonl = path.join(home, 'logs', 'cabinet-experience.jsonl');
+		assert.equal(fs.existsSync(jsonl), true, 'formal sink wrote the jsonl');
+		const lines = fs.readFileSync(jsonl, 'utf8').split('\n').filter((l) => l !== '');
+		assert.equal(lines.length, 1, 'exactly one formal record');
+		assert.equal(JSON.parse(lines[0]).turns, 400, 'formal record carries the full aggregate');
+		assert.equal(fs.existsSync(partial), false, 'partial removed after dispose sink');
+		void appended;
+		dispose();
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+await check('13) real-shaped tool/call + tool/result (callId/step, message.content[]) slim to the folded fields', () => {
+	const realShape = [
+		{ type: 'turn/start', time: 1000, data: { turn: 1 } },
+		{ type: 'tool/call', time: 1100, data: { turn: 1, step: 1, callId: 'call_00_x', name: 'write', arguments: '{"path":"a"}' } },
+		{ type: 'tool/result', time: 1200, data: { turn: 1, step: 1, callId: 'call_00_x', message: { isError: false, content: [{ type: 'text', text: 'Created file' }] } } },
+		{ type: 'tool/call', time: 1300, data: { turn: 1, step: 2, callId: 'call_00_y', name: 'bash', arguments: '{}' } },
+		{ type: 'tool/result', time: 1400, data: { turn: 1, step: 2, callId: 'call_00_y', message: { isError: true, content: [{ type: 'text', text: 'exit 1' }] }, error: { name: 'Error', code: 'E1' } } },
+		{ type: 'turn/end', time: 1500, data: { turn: 1, reason: { kind: 'completed' } } }
+	];
+	const slimmed = realShape.map((e) => slimDistillEvent(e)).filter(Boolean);
+	const folded = slimmed.reduce((acc, e) => foldExperienceEvent(acc, e), initialExperienceState('real-1'));
+	// slim keeps ONLY the folded fields — callId/step/content never reach state or sink
+	assert.deepEqual(slimmed.map((e) => e.type), ['turn/start', 'tool/call', 'tool/result', 'tool/call', 'tool/result', 'turn/end']);
+	assert.equal('callId' in slimmed[1].data, false, 'callId dropped by slim');
+	assert.equal('step' in slimmed[1].data, false, 'step dropped by slim');
+	assert.deepEqual(slimmed[1].data, { name: 'write' });
+	assert.deepEqual(slimmed[2].data, { error: undefined, message: { isError: false } }, 'content[] dropped, isError kept');
+	assert.deepEqual(slimmed[4].data.message, { isError: true });
+	assert.equal(folded.tools.write, 1);
+	assert.equal(folded.tools.bash, 1);
+	assert.equal(folded.failed, true, 'isError:true marks failed');
+	assert.equal(folded.turns, 1);
+	// legacy buildExperienceRecord over the same real shape
+	const rec = buildExperienceRecord(realShape, 'real-1');
+	assert.equal(rec.failed, true);
+	assert.deepEqual(rec.tools, { write: 1, bash: 1 });
+	assert.equal(JSON.stringify(rec).includes('Created file'), false, 'no command bodies in the record');
+	assert.equal(JSON.stringify(rec).includes('call_00'), false, 'no call ids in the record');
+});
+
+assert.equal(passed, 13);
+console.log(`test-distill: ${passed}/13 PASS`);
