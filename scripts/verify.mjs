@@ -179,8 +179,15 @@ if (pkg) {
   if (!/GET x/.test(indexSrc) && !/tryMembership/.test(indexSrc)) problems.push('index.js does not use tryMembership for team membership');
   if (!/interpolate:\s*false/.test(indexSrc)) problems.push('index.js member section does not disable interpolation');
   if (!/cabinet:member/.test(indexSrc)) problems.push('index.js is missing the cabinet:member section name');
-  if (/DSH_HOME/.test(indexSrc)) problems.push('index.js hardcodes a DSH_HOME-relative import fallback');
-  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, no DSH_HOME path fallback)');
+  // Whitelist pinned to the one legitimate sink line (experience distill JSONL):
+  // a line carrying the home env var must BE the return of experienceFilePath(),
+  // anchored with no comment prefix. Any other read (import/require/join/comment
+  // replica) turns this red.
+  const distillSinkLine = /^\treturn path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-experience\.jsonl'\);$/;
+  const dshHomeLines = indexSrc.split('\n').filter((line) => line.includes('DSH_HOME'));
+  const misplacedDshHome = dshHomeLines.filter((line) => !distillSinkLine.test(line));
+  if (misplacedDshHome.length > 0) problems.push('index.js uses DSH_HOME outside the pinned cabinet-experience.jsonl sink line');
+  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, DSH_HOME only on the cabinet-experience.jsonl sink line)');
   else bad('index.js member injection', problems.join('; '));
 
   const injectUi = Array.isArray(pkg?.dsh?.client?.inject) && pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings');
@@ -386,6 +393,33 @@ if (existsSync(PATCH_PATH)) {
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
+
+  // CI must actually run the distill tests. The gh token has no `workflow`
+  // scope, so ci.yml cannot be pushed from here (403) and the CI-side step can
+  // only be requested: package.json test chaining test-distill is the hard
+  // assertion; a ci.yml that lists test-* steps without test-distill is a
+  // warning (maintainer adds `node scripts/test-distill.mjs` beside them).
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const testScript = String(pkg?.scripts?.test ?? '');
+  if (!/test-distill/.test(testScript)) {
+    bad('package.json test chains test-distill', `scripts.test = ${JSON.stringify(testScript)} — deleting test-distill from npm test must fail here`);
+  } else {
+    ok('package.json test chains test-distill');
+  }
+  const ciPath = join(ROOT, '.github', 'workflows', 'ci.yml');
+  if (existsSync(ciPath)) {
+    const ciText = readFileSync(ciPath, 'utf8');
+    const listsTestSteps = /node\s+scripts\/test-[a-z0-9-]+\.mjs/.test(ciText);
+    if (!listsTestSteps) {
+      ok('ci.yml runs no test-* step yet — npm-test chain is sufficient (ask maintainer to add `node scripts/test-distill.mjs`)');
+    } else if (/node\s+scripts\/test-distill\.mjs/.test(ciText)) {
+      ok('ci.yml references test-distill');
+    } else {
+      warning('ci.yml lists test-* steps but omits test-distill', 'add `node scripts/test-distill.mjs` beside the other test steps (cannot be changed from this PR: token lacks workflow scope)');
+    }
+  } else {
+    ok('ci.yml absent — npm-test chain is sufficient (ask maintainer to add `node scripts/test-distill.mjs`)');
+  }
 
   const guards = [
     ["tool-bash disabled on win32", "disabled: !!js process.platform === 'win32'"],
