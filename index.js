@@ -545,7 +545,7 @@ function normalizeDistill(raw) {
  */
 /** Fresh per-session aggregation state: counters only, NEVER raw events. */
 function initialExperienceState(sessionId) {
-	return { sessionId, startedAt: null, endedAt: null, turns: 0, tools: {}, tasks: [], failed: false, _taskAt: new Map() };
+	return { sessionId, startedAt: null, endedAt: null, turns: 0, tools: {}, tasks: [], failed: false, _taskAt: new Map(), pendingCount: 0, lastFlushAt: 0 };
 }
 
 /**
@@ -556,6 +556,7 @@ function initialExperienceState(sessionId) {
  */
 function foldExperienceEvent(state, event) {
 	if (event === null || typeof event !== 'object' || state === null || typeof state !== 'object') return state;
+	state.pendingCount = (state.pendingCount ?? 0) + 1;
 	if (typeof event.time === 'number') {
 		if (state.startedAt === null || event.time < state.startedAt) state.startedAt = event.time;
 		if (state.endedAt === null || event.time > state.endedAt) state.endedAt = event.time;
@@ -579,8 +580,8 @@ function buildExperienceRecord(events, sessionId) {
 	const state = Array.isArray(events)
 		? events.reduce((acc, event) => foldExperienceEvent(acc, event), initialExperienceState(sessionId))
 		: (events !== null && typeof events === 'object' && 'turns' in events ? events : initialExperienceState(sessionId));
-	const { _taskAt, ...record } = state;
-	void _taskAt;
+	const { _taskAt, pendingCount, lastFlushAt, ...record } = state;
+	void _taskAt; void pendingCount; void lastFlushAt;
 	return record;
 }
 
@@ -613,6 +614,29 @@ function postExperienceJson(url, body, timeoutMs) {
 /** Pinned sink line: the ONLY place the home env var is read. */
 function experienceFilePath() {
 	return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'logs', 'cabinet-experience.jsonl');
+}
+
+/** Pinned partial path (crash-kill safety net), same home pin as the sink line. */
+function experiencePartialPath() {
+	return path.join(path.dirname(experienceFilePath()), 'cabinet-experience.partial.json');
+}
+
+/** Overwrite the single partial snapshot. Never throws; returns {ok,...}. */
+function writeExperiencePartial(record) {
+	try {
+		const file = experiencePartialPath();
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify(record));
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, error: String(error?.message ?? error) };
+	}
+}
+
+/** Remove the partial snapshot after a successful full sink. Never throws. */
+function removeExperiencePartial() {
+	try { fs.rmSync(experiencePartialPath(), { force: true }); return { ok: true }; }
+	catch (error) { return { ok: false, error: String(error?.message ?? error) }; }
 }
 
 /** Append one record line, trimming the file to maxRecords. Never throws. */
@@ -698,24 +722,48 @@ function isCabinetOwnedSession(session) {
 	return false;
 }
 
+const SKIP_WARN_EVERY = 50;
+const FLUSH_EVENTS = 200;
+
 function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 	const live = readField(config, 'distill');
 	const policy = normalizeDistill(isNonEmptyObject(live) ? live : fallback);
 	if (policy === null) return () => {};
 	// Incremental aggregation state per cabinet session: counters only.
 	const states = new Map();
-	const counters = { skippedUnknownOwner: 0, collected: 0 };
+	const counters = { skippedUnknownOwner: 0, collected: 0, partialFlushes: 0 };
+	let warnedAt = 0;
+	const noteSkip = () => {
+		counters.skippedUnknownOwner += 1;
+		const n = counters.skippedUnknownOwner;
+		if (n === 1 || n - warnedAt >= SKIP_WARN_EVERY) {
+			warnedAt = n;
+			try {
+				warn?.(`cabinet-distill: skipped unknown-owner sessions=${n} (repeated growth means the ownership check no longer matches host fields)`);
+			} catch { /* warn must never throw */ }
+		}
+	};
+	const flushPartial = (id, state) => {
+		try {
+			const result = writeExperiencePartial(buildExperienceRecord(state, id));
+			if (result.ok) { state.pendingCount = 0; state.lastFlushAt = Date.now(); counters.partialFlushes += 1; }
+			else warn?.(`cabinet-distill: partial flush failed: ${result.error}`);
+		} catch (error) {
+			try { warn?.(`cabinet-distill: partial flush failed: ${String(error)}`); } catch { /* noop */ }
+		}
+	};
 	const onEvent = (session, event) => {
 		try {
-			if (!isCabinetOwnedSession(session)) { counters.skippedUnknownOwner += 1; return; }
+			if (!isCabinetOwnedSession(session)) { noteSkip(); return; }
 			const slim = slimDistillEvent(event);
 			if (slim === undefined) return;
 			const id = session?.id;
-			if (typeof id !== 'string' || id === '') { counters.skippedUnknownOwner += 1; return; }
+			if (typeof id !== 'string' || id === '') { noteSkip(); return; }
 			let state = states.get(id);
 			if (state === undefined) { state = initialExperienceState(id); states.set(id, state); }
 			foldExperienceEvent(state, slim);
 			counters.collected += 1;
+			if (state.pendingCount >= FLUSH_EVENTS) flushPartial(id, state);
 		} catch { /* collection never breaks the event stream */ }
 	};
 	const onDisposed = (session) => {
@@ -726,7 +774,10 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 			states.delete(id);
 			if (state === undefined) return;
 			const record = buildExperienceRecord(state, id);
-			void Promise.resolve(sinkExperience(record, policy, { warn })).catch((error) => {
+			void Promise.resolve(sinkExperience(record, policy, { warn })).then(() => {
+				// Full record is durable now (or skipped by minTurns) — drop the partial.
+				removeExperiencePartial();
+			}).catch((error) => {
 				try { warn?.(`cabinet-distill: sink rejected: ${String(error)}`); } catch { /* noop */ }
 			});
 		} catch (error) {
@@ -757,6 +808,7 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 		states.clear();
 	};
 	dispose.counters = counters;
+	try { ctx.set?.('cabinet-distill', { counters }); } catch { /* ctx has no set in tests */ }
 	return dispose;
 }
 
@@ -938,4 +990,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, initialExperienceState, foldExperienceEvent, isCabinetOwnedSession, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, initialExperienceState, foldExperienceEvent, isCabinetOwnedSession, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
