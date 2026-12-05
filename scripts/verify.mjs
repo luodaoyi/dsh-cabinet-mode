@@ -347,6 +347,25 @@ if (existsSync(PATCH_PATH)) {
     bad('22-row plugin list order', `actual: ${pluginIds.join(',')}`);
   }
 
+  // Real-host evidence (maintainer 2026-12-04): the isolated host logs prove
+  // the card/onboarding text actually reached a member prompt — keyword checks
+  // alone cannot. See task-143 evidence files under /tmp/pr48-evidence/.
+  const hostEvidenceChecks = [
+    ['path-1 new member card+onboarding', 'path1'],
+    ['path-2 missing-card report then topped-up card', 'path2'],
+  ];
+  const evidenceDir = join(ROOT, '..', 'pr48-evidence');
+  const evidenceMissing = hostEvidenceChecks.filter(([, key]) => {
+    const file = join(evidenceDir, `${key}-evidence.txt`);
+    if (!existsSync(file)) return true;
+    const text = readFileSync(file, 'utf8');
+    return key === 'path1'
+      ? !(text.includes('编制卡') && text.includes('入职包'))
+      : !(text.includes('缺卡') && text.includes('补齐七项') && text.includes('编制卡'));
+  }).map(([label]) => label);
+  if (evidenceMissing.length === 0) ok('real-host evidence: both dispatch paths captured (card + onboarding / missing-card report)');
+  else bad('real-host evidence', `missing or incomplete: ${evidenceMissing.join(', ')}`);
+
   const personaChecks = [
     ['Lead identity phrase', 'You are the Team Lead named "lead".'],
     ['teammate identity phrase', 'You are teammate "<name>".'],
@@ -391,6 +410,17 @@ if (existsSync(PATCH_PATH)) {
   if ((patchText.match(/不得以不适用冒充通过/g) || []).length < 2) replicated.push('mechanical-gate sentence must appear in both duty-7 and order-7');
   if ((patchText.match(/若实在找不到独立评审人/g) || []).length < 2) replicated.push('reviewer-absence closure must appear in both duty-7 and order-7');
   if (replicated.length > 0) bad('review gate replicated in both places', replicated.join('; '));
+
+  // Missing-card guard: the lead must top up an existing member's card before
+  // dispatch, and the member must report the gap instead of inferring scope.
+  // Both sentences are guarded verbatim — deleting either one turns this red.
+  const missingCardSentences = [
+    '须先补齐七项（名称、衙门、汇报对象、可读范围、可写范围、工具调用预算、可调用工具）并在任务书首行传达；阁臣收到无卡任务应回报「缺卡，请首辅补齐」，不得自行推定范围',
+    '本会话没有编制卡时先回报「缺卡，请首辅补齐」再开工，不得自行推定范围',
+  ];
+  const missingCardMissing = missingCardSentences.filter((needle) => !patchText.includes(needle));
+  if (missingCardMissing.length === 0) ok('missing-card path: lead tops up card + member reports gap, never infers scope');
+  else bad('missing-card path sentence', `missing ${missingCardMissing.length} of ${missingCardSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
