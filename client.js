@@ -2397,6 +2397,10 @@ window.__ModuleLoader__.load({
 			'@supports not (offset-path:rect(0 100% 100% 0 round 12px)){[data-cabinet-sweep]::before{display:none}}',
 			'[data-cabinet-sweep] > *{position:relative;z-index:1}',
 			'@media (prefers-reduced-motion: reduce){[data-cabinet-sweep]::before{animation:none!important;display:none}}',
+			// 折叠必须真隐藏（task-144①）：本宿主引擎的 closed <details> 不隐藏
+			// 子节点（实测无样式子节点 clientHeight 仍 >0），且子节点内联 display
+			// 会压过任何非 important 规则——用作用域内 !important 兜底，开合即显隐。
+			'[data-cabinet-team-overview]:not([open]) > *:not(summary),[data-cabinet-member-tasks]:not([open]) > *:not(summary){display:none!important}',
 			// 右栏拖拽手柄 hover 高亮（宽度可调，见 CABINET_RAIL_DEFAULT_WIDTH）。
 			'[data-cabinet-rail-handle]:hover{background:rgba(79,140,255,.45)}',
 			// running avatar: rotating conic ring (panel + native roster) and glow
@@ -3391,6 +3395,21 @@ window.__ModuleLoader__.load({
 			return best;
 		}
 
+		// 归属唯一口径（task-144）：首辅卡、团队总览运行中计数、泳道 taskCount 都走
+		// 这里。双身份：任务板可能存显示名或成员 id，两者都算；规范 id 'lead' 只归
+		// 首辅——首辅以别名出现（role==='lead'、id==='lead'、命中首辅别名表）时，
+		// owner='lead' 的任务仍归首辅卡，卡片与总览不再各数各的。
+		const LEAD_OWNERSHIP_ALIASES = new Set(['lead', '首辅', '内阁首辅']);
+		function memberOwnsTask(member, task, leadSessionId) {
+			if (member === undefined || member === null || task === undefined || task === null) return false;
+			const owner = task.ownerName;
+			if (typeof owner !== 'string' || owner === '') return false;
+			if (owner === member.name || owner === member.id) return true;
+			if (owner !== 'lead') return false;
+			if (member.role === 'lead' || member.id === 'lead' || LEAD_OWNERSHIP_ALIASES.has(member.name)) return true;
+			// 未显式标 mate 的当前绑定会话兜底；显式阁臣绝不冒领首辅任务。
+			return typeof leadSessionId === 'string' && leadSessionId !== '' && member.id === leadSessionId && member.role !== 'mate';
+		}
 		function Chip({ color, children, title, onClick }) {
 			return h('span', {
 				title,
@@ -3631,28 +3650,6 @@ window.__ModuleLoader__.load({
 			return { tokens, elapsedMs };
 		}
 
-		/** 估算费用：usage 带 4 桶分项（buckets）且每桶都有单价（rate, $/MTok）
-		 * 才求和；缺任一项返回 undefined（显示 —），不拿合计拆桶瞎算、不出 0/NaN。 */
-		function costEstimateOf(usage) {
-			if (usage === undefined || usage === null || typeof usage !== 'object') return undefined;
-			const buckets = usage.buckets;
-			const rate = usage.rate;
-			if (buckets === undefined || buckets === null || typeof buckets !== 'object') return undefined;
-			if (rate === undefined || rate === null || typeof rate !== 'object') return undefined;
-			let total;
-			let seen = 0;
-			for (const key of Object.keys(buckets)) {
-				const value = buckets[key];
-				if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
-				const unit = rate[key];
-				if (typeof unit !== 'number' || !Number.isFinite(unit) || unit < 0) return undefined;
-				seen += 1;
-				total = (total ?? 0) + (value * unit) / 1e6;
-			}
-			if (seen === 0 || total === undefined || !Number.isFinite(total)) return undefined;
-			return total;
-		}
-
 		// One card of the org chart: avatar + name (+ lead badge / current tag) on
 		// line one; status dot + state text (+ live dots / model) on line two.
 		// State text carries a theme-aware class so 11px copy clears 3:1 in both
@@ -3765,7 +3762,6 @@ window.__ModuleLoader__.load({
 			// indicates task bookkeeping, which may remain in_progress while idle.
 			const taskLive = activeTask !== null && activeTask !== undefined && activeTask.status === 'in_progress';
 			const animating = member.phase === 'active' && (running === true || taskLive);
-			// 估算费用：有单价有分项才显示金额，否则 —；title 标明估算非账单。
 			const status = member.phase === 'active' ? (running === true ? 'running' : 'inactive') : member.phase;
 			const canOpen = typeof onOpen === 'function'
 				&& isCurrent !== true
@@ -5750,7 +5746,7 @@ window.__ModuleLoader__.load({
 					// 与事件数是真实计数——缺的不编。
 					const model = modelOf(member.id);
 					const usage = usageOfMember(member);
-					const taskCount = tasks.filter((task) => task !== null && task !== undefined && (task.ownerName === member.name || task.ownerName === member.id)).length;
+					const taskCount = tasks.filter((task) => memberOwnsTask(member, task, sessionId)).length;
 					const canOpen = typeof openMemberSession === 'function' && openableMember(member);
 					return h('div', {
 						key: member.id,
@@ -5865,7 +5861,7 @@ window.__ModuleLoader__.load({
 				return h('div', { ref: panelRef, style: PANEL }, body);
 			}
 
-			const isLeadTask = (task) => task.ownerName === 'lead' || (lead !== undefined && task.ownerName === lead.name);
+			const isLeadTask = (task) => memberOwnsTask(leadShown, task, sessionId);
 			const unassigned = tasks.filter((task) => !task.ownerName);
 			const leadOwn = tasks.filter((task) => task.ownerName !== undefined && isLeadTask(task));
 
@@ -5944,17 +5940,14 @@ window.__ModuleLoader__.load({
 			}
 
 			// PR-B 团队总览（顶部一行，details 可折叠）：人数/运行中/失败用现有
-			// running 与 animating 口径；token 合计复用 teamUsageOf；费用仅当每个
-			// 成员 usage 都带分项单价（costEstimateOf）才求和，否则 —（估算非账单）。
+			// running 与 animating 口径；token 合计复用 teamUsageOf；归属统一走
+			// memberOwnsTask（与首辅卡、泳道 taskCount 同一口径）；无价格来源，不渲染费用。
 			const overviewUsages = [leadUsage, ...mateUsages];
 			const overviewTokens = teamUsageOf(overviewUsages).tokens;
-			const overviewCosts = overviewUsages.map(costEstimateOf);
-			const overviewCost = members.length > 0 && overviewCosts.length > 0 && overviewCosts.every((cost) => typeof cost === 'number' && Number.isFinite(cost))
-				? overviewCosts.reduce((sum, cost) => sum + cost, 0) : undefined;
 			const overviewLiveOf = (member) => {
 				if (member === undefined || member === null || member.phase !== 'active') return false;
 				if (runningOf(member.id) === true) return true;
-				const own = tasks.filter((task) => task !== undefined && task !== null && (task.ownerName === member.name || task.ownerName === member.id));
+				const own = tasks.filter((task) => memberOwnsTask(member, task, sessionId));
 				const at = activeTaskOf(own);
 				return at !== null && at !== undefined && at.status === 'in_progress';
 			};
@@ -5965,16 +5958,19 @@ window.__ModuleLoader__.load({
 				'data-cabinet-team-overview': '1',
 				open: true,
 				style: { position: 'relative', zIndex: 1, boxSizing: 'border-box', fontSize: 11.5, color: INK2, marginBottom: 12, padding: '6px 10px', border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.3))', borderRadius: 8, background: 'var(--dsw-alias-bg-layer-1, light-dark(#ffffff, #26292d))' }
-			}, [h('summary', { key: 'sum', style: { cursor: 'pointer', display: 'flex', gap: 10, flexWrap: 'wrap', minWidth: 0 } }, [
-				h('span', { key: 'ttl', style: { fontWeight: 600, color: INK } }, tt('team.overview')),
-				h('span', { key: 'tot', 'data-cabinet-team-total': String(members.length) }, tt('team.total') + ' ' + members.length),
-				h('span', { key: 'run', 'data-cabinet-team-running': String(overviewRunning) }, tt('team.running') + ' ' + overviewRunning),
-				h('span', { key: 'fail', 'data-cabinet-team-failed': String(overviewFailed) }, tt('team.failed') + ' ' + overviewFailed),
-				typeof overviewTokens === 'number' && Number.isFinite(overviewTokens)
-					? h('span', { key: 'tok', 'data-cabinet-team-tokens': String(overviewTokens) }, tt('team.token') + ' ' + formatTokenCount(overviewTokens))
-					: null,
-				h('span', { key: 'cost', 'data-cabinet-team-cost': overviewCost !== undefined ? overviewCost.toFixed(4) : 'none', title: tt('usage.costEstimate') }, tt('team.cost') + ' ' + (overviewCost !== undefined ? '$' + overviewCost.toFixed(2) : '\u2014'))
-			])]);
+			}, [
+				// summary 只放标题：指标全部进内容区，折叠（切 open）才真正隐藏；
+				// 原实现把指标全塞在 summary 里，点开合只切 open、内容永远可见。
+				h('summary', { key: 'sum', style: { cursor: 'pointer', fontWeight: 600, color: INK } }, tt('team.overview')),
+				h('div', { key: 'ovbody', 'data-cabinet-team-overview-body': '1', style: { display: 'flex', gap: 10, flexWrap: 'wrap', minWidth: 0, paddingTop: 4 } }, [
+					h('span', { key: 'tot', 'data-cabinet-team-total': String(members.length) }, tt('team.total') + ' ' + members.length),
+					h('span', { key: 'run', 'data-cabinet-team-running': String(overviewRunning) }, tt('team.running') + ' ' + overviewRunning),
+					h('span', { key: 'fail', 'data-cabinet-team-failed': String(overviewFailed) }, tt('team.failed') + ' ' + overviewFailed),
+					typeof overviewTokens === 'number' && Number.isFinite(overviewTokens)
+						? h('span', { key: 'tok', 'data-cabinet-team-tokens': String(overviewTokens) }, tt('team.token') + ' ' + formatTokenCount(overviewTokens))
+						: null
+				])
+			]);
 			const treeChildren = [
 				h('svg', {
 					key: 'links',
@@ -6026,7 +6022,7 @@ window.__ModuleLoader__.load({
 						// Owner identity is dual: task boards store either the display
 						// name or the member id (deploy: owner=probe-mate = id), so both
 						// must resolve or the card shows idle with no scopes row.
-						const own = tasks.filter((task) => task !== null && task !== undefined && (task.ownerName === member.name || task.ownerName === member.id));
+						const own = tasks.filter((task) => memberOwnsTask(member, task, sessionId));
 						content = h(MemberCard, {
 							member,
 							running: memberRunning,
@@ -7379,7 +7375,6 @@ window.__ModuleLoader__.load({
 			'team.running': '运行中',
 			'team.failed': '失败',
 			'team.token': 'Token',
-			'team.cost': '估算费用',
 			'section.roster': '首辅与阁臣 · 派活与任务',
 			'lead.tag': '内阁首辅',
 			'current': '当前',
@@ -7407,7 +7402,6 @@ window.__ModuleLoader__.load({
 			'task.unassigned': '未分派',
 			'usage.tokens': 'token',
 			'usage.elapsed': '耗时',
-			'usage.costEstimate': '按公开单价估算，非官方账单',
 			'usage.costNoRate': '暂无该模型公开单价，不估算',
 			'usage.context': '上下文',
 			'usage.team': '团队合计（含首辅）',
@@ -7556,7 +7550,6 @@ window.__ModuleLoader__.load({
 			'team.running': 'Running',
 			'team.failed': 'Failed',
 			'team.token': 'Token',
-			'team.cost': 'Est. cost',
 			'section.roster': 'Lead and ministers · dispatch',
 			'lead.tag': '内阁首辅',
 			'current': 'current',
@@ -7584,7 +7577,6 @@ window.__ModuleLoader__.load({
 			'task.unassigned': 'unassigned',
 			'usage.tokens': 'tokens',
 			'usage.elapsed': 'elapsed',
-			'usage.costEstimate': 'Estimated from public list prices, not an official bill',
 			'usage.costNoRate': 'No public list price for this model, not estimated',
 			'usage.context': 'context',
 			'usage.team': 'team total (incl. lead)',
