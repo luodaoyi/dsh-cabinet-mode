@@ -2938,29 +2938,128 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     // works 臂：10000(catalog) 与 10500(roster) 是同对会话相隔 500ms 的两条独立委派、
     // 都无 ID → 都保留；lead 臂 14000(catalog)+14500(roster) 同 delegationId d-1 → 合成
     // 一条；17000(d-2)/17500(d-3) 不同 ID → 不合并。
-    sources['lead-session'].push(leadWindow.concat([
-      durable('subagent/catalog', 7, 10000, { childId: 'm-works', childCreatedAt: 10000, label: 'works-a' }),
-      durable('team/member', 8, 10500, { member: { id: 'm-works', name: 'works' } }),
-      durable('subagent/catalog', 9, 14000, { childId: 'lead-session', childCreatedAt: 14000, label: 'lead-a', delegationId: 'd-1' }),
-      durable('team/member', 10, 14500, { member: { id: 'lead-session', name: 'lead' }, delegationId: 'd-1' }),
-      durable('team/member', 12, 17000, { member: { id: 'lead-session', name: 'lead' }, delegationId: 'd-2' }),
-      durable('subagent/catalog', 11, 17500, { childId: 'lead-session', childCreatedAt: 17500, label: 'lead-b', delegationId: 'd-3' })
-    ]));
-    groupRender({ activeTab: 'timeline', team: tlTeam });
+    // ── task-142（维护者 12-04 12:19）：用真实宿主事件形状验证三件事 ──
+    // 权威关联 ID = 子会话 id：subagent/catalog 的 childId 与 team/member 的
+    // member.id 是同一个 SessionId（dsh-subagent/lib/index.js:807-820 与
+    // dsh-experimental-agent-team/lib/types/types.d.ts:33）。不是时间窗。
+    // A) catalog{version:0,childId:'m-works',childCreatedAt,mode,label} +
+    //    team/member{version:2,teamId,member:{id:'m-works',...}} → 同一子会话 id，方块计数 1。
+    // B) 同一对成员（lead→probe-mate）连续两次委派，childId 不同（m-probe-2 / m-probe-3），
+    //    相隔 500ms → 两颗都在（时间窗启发式会把它们误并，这里必须都保留）。
+    //    真实形状：两条 catalog 落在首辅日志，各自 member 入册事件紧随其后。
+    // C) catalog 的 label 为空串 → 仍产出一颗（缺标题不丢）。
+    const savedLeadEntries = sources['lead-session'].getSnapshot().entries;
+    const savedProbeSource = sources['m-probe'];
+    sources['m-probe'] = makeSource([
+      durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })
+    ]);
+    // 断言窗口全新（不含任何 fixture 历史），断言完立刻还原，不污染回归用例。
+    sources['lead-session'] = makeSource([
+      // A) 同一子会话 id c-1：真实形状 catalog.childId === member.id（= 名册成员 m-probe），两条只画一颗。
+      durable('subagent/catalog', 7, 10000, { version: 0, childId: 'm-probe', childCreatedAt: 10000, mode: 'spawn', label: '写测试' }),
+      durable('team/member', 8, 10100, { version: 2, teamId: 't-1', member: { id: 'm-probe', name: '写测试', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      // B) 同一对成员连续两次委派，childId 不同（m-dali-2 / m-dali-3），相隔 500ms → 两颗都在。
+      durable('subagent/catalog', 9, 11000, { version: 0, childId: 'm-probe-2', childCreatedAt: 11000, mode: 'spawn', label: '第二次委派' }),
+      durable('team/member', 10, 11500, { version: 2, teamId: 't-1', member: { id: 'm-probe-2', name: '第二次委派', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      durable('subagent/catalog', 11, 11500, { version: 0, childId: 'm-probe-3', childCreatedAt: 11500, mode: 'spawn', label: '第三次委派' }),
+      durable('team/member', 12, 11600, { version: 2, teamId: 't-1', member: { id: 'm-probe-3', name: '第三次委派', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      durable('subagent/catalog', 16, 12000, { version: 0, childId: 'm-probe-4', childCreatedAt: 12000, mode: 'spawn', label: '' }),
+      durable('team/member', 17, 12100, { version: 2, teamId: 't-1', member: { id: 'm-probe-4', name: '', description: '', provider: 'spawn', context: 'fresh', phase: 'active' } }),
+      // keep the lead lane alive (laneHasWork) so lead's own delegation squares can render
+      durable('user/message', 13, 12500, { role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'user', rpcId: 'rpc-real' } })
+    ]);
+    const tlProbe = { members: [
+      { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'm-probe', name: 'probe-mate', role: 'mate', phase: 'active' },
+      { id: 'm-probe-2', name: 'probe-2', role: 'mate', phase: 'active' },
+      { id: 'm-probe-3', name: 'probe-3', role: 'mate', phase: 'active' },
+      { id: 'm-probe-4', name: 'probe-4', role: 'mate', phase: 'active' }
+    ], tasks: [] };
+    // 每个子会话有自己的日志源，泳道带一条消息保证第一帧就活。
+    sources['m-probe-2'] = makeSource([durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['m-probe-3'] = makeSource([durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['m-probe-4'] = makeSource([durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    groupRender({ activeTab: 'timeline', team: tlProbe });
     settleReady();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    const dedupSettled = groupRender({ activeTab: 'timeline', team: tlTeam });
+    const realShapeView = groupRender({ activeTab: 'timeline', team: tlProbe });
+    const realSquares = nodesOf(realShapeView.tree, 'data-cabinet-timeline-event-kind')
+      .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'delegation');
+    // A) 同一子会话 id 的两条记录只画一颗
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 10000).length, 1,
+      'A: 同 childId/member.id 的 catalog+member 合成一颗（10000），got ' + realSquares.length);
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 10100).length, 0,
+      'A: 10100 的第二条被合并，不画第二颗');
+    // B) 不同 childId、相隔 500ms 的两次独立委派都保留
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 11000).length, 1, 'B: 11000(c-2) 在场');
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 11500).length, 1, 'B: 11500(c-3) 在场，相隔 500ms 不合并');
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 11600).length, 0, 'B: 11600 的 member 入册与 11500 同 id 被合并');
+    // C) label 空串仍产出一颗
+    // C) label 空串：折叠行仍产出（缺标题不丢），渲染层因 text 为空不画方块——
+    //    两层各断言一次，防止「因空标题被过滤」的回归。
+    const cFoldAll = client.groupChatFold(sources['lead-session'].getSnapshot().entries).rows;
+    const cFoldRows = cFoldAll.filter((r) => r.kind === 'delegation' && r.time === 12000);
+    assert.equal(cFoldRows.length, 1, 'C: label 空串的委派仍产出一条 delegation 行（缺标题不丢），got ' + cFoldRows.length);
+    assert.equal(cFoldRows[0].to, 'm-probe-4', 'C: the row keeps its child session target');
+    assert.equal(realSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 12000).length, 1, 'C: label 空串的委派仍产出一颗方块（缺标题不丢）');
+    // A/B/C 的 4 颗全在场，且没有多余方块
+    assert.equal(realSquares.length, 4, 'A 合成一颗 + B 两颗 + C 一颗共 4 颗，got ' + realSquares.length + ' times=' + JSON.stringify(realSquares.map((node) => Number(node.props['data-cabinet-timeline-event-time']))));
+    // 还原 lead 源到回归用例的 lead-window 与 probe 源（后续断言依赖它们）。
+    sources['lead-session'] = makeSource(leadWindow);
+    sources['m-probe'] = savedProbeSource;
+    delete sources['m-probe-2'];
+    delete sources['m-probe-3'];
+    delete sources['m-probe-4'];
+
+    // ── 合成 delegationId 的既有回归（无 ID 不合并 / 同 ID 合并 / 不同 ID 各留）──
+    // 这些用例的 childId 指向 tlTeam 成员（m-works / lead-session），换回 tlTeam 渲染。
+    const tlSynth = { members: [
+      { id: 'lead-session', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'm-works', name: 'works', role: 'mate', phase: 'active' },
+      { id: 'm-works-a', name: 'works-a', role: 'mate', phase: 'active' },
+      { id: 'm-works-b', name: 'works-b', role: 'mate', phase: 'active' },
+      { id: 'm-quiet', name: 'quiet', role: 'mate', phase: 'active' }
+    ], tasks: [{ id: '7', subject: '时间线联动任务', status: 'in_progress', ownerName: 'works' }] };
+    // 每个新子会话带一条消息，保证泳道第一帧就活（laneHasWork）。
+    sources['m-works-a'] = makeSource([durable('assistant/message', 1, 9900, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['m-works-b'] = makeSource([durable('assistant/message', 1, 9900, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })]);
+    sources['lead-session'] = makeSource(leadWindow.concat([
+      // 无 ID 不合并：两条独立委派 childId 不同（m-works-a / m-works-b），都保留。
+      durable('subagent/catalog', 7, 10000, { childId: 'm-works-a', childCreatedAt: 10000, label: 'works-a' }),
+      durable('team/member', 8, 10500, { member: { id: 'm-works-b', name: 'works' } }),
+      // 同子会话 id：14000(catalog)+14500(member) 都指向 lead-session → 合成一条（保留最早 14000）。
+      durable('subagent/catalog', 9, 14000, { childId: 'lead-session', childCreatedAt: 14000, label: 'lead-a' }),
+      durable('team/member', 10, 14500, { member: { id: 'lead-session', name: 'lead' } }),
+      // 不同子会话 id：17000(c-lead-2)/17500(c-lead-3) → 不合并，各留一条。
+      durable('team/member', 12, 17000, { member: { id: 'c-lead-2', name: 'lead-2' } }),
+      durable('subagent/catalog', 11, 17500, { childId: 'c-lead-3', childCreatedAt: 17500, label: 'lead-b' })
+    ]));
+    groupRender({ activeTab: 'timeline', team: tlSynth });
+    settleReady();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const dedupSettled = groupRender({ activeTab: 'timeline', team: tlSynth });
     const delegationSquares = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-event-kind')
       .filter((node) => node.props['data-cabinet-timeline-event-kind'] === 'delegation');
     const toWorks = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works');
+    const toWorksA = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works-a');
+    const toWorksB = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'm-works-b');
     const toLead = delegationSquares.filter((node) => node.props['data-cabinet-timeline-event-to'] === 'lead-session');
-    // works 臂：2000(fixture，无 ID) + 10000 + 10500（无 ID 相隔 500ms 的两条独立委派都留）= 3
-    assert.equal(toWorks.length, 3, '无 ID 的两条独立委派都保留 → works 3 条，got ' + toWorks.length);
-    // lead 臂：14000+14500 同 ID d-1 合成一条；17000(d-2)、17500(d-3) 不同 ID 各留 = 3
-    assert.equal(toLead.length, 3, '同 ID 合并、不同 ID 不并 → lead 3 条，got ' + toLead.length);
-    assert.equal(delegationSquares.length, 6, '去重后剩余委派方块共 6 条，got ' + delegationSquares.length);
+    // works 臂：fixture 2000（m-works）+ 10000（m-works-a）+ 10500（m-works-b）
+    // 三条 childId 各不相同 → 全部保留（去重键=子会话 id，无相同 id 不合并）。
+    assert.equal(toWorks.length, 1, 'fixture m-works 方块保留，got ' + toWorks.length);
+    assert.equal(toWorksA.length, 1, '独立 childId m-works-a 保留，got ' + toWorksA.length);
+    assert.equal(toWorksB.length, 1, '独立 childId m-works-b 保留，got ' + toWorksB.length);
+    // lead 臂：14000+14500 同子会话 id 合成一条（保留最早 14000）；14500 不再画。
+    assert.equal(toLead.length, 1, '同子会话 id 合成一条 → lead 1 条，got ' + toLead.length);
+    assert.equal(delegationSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 14500).length, 0, '14500 与 14000 同 id 被合并');
+    // 不同子会话 id 的两条：fold 层各留一条（渲染需泳道，A/B 真实形状用例已覆盖渲染层）。
+    const leadFoldRows = client.groupChatFold(sources['lead-session'].getSnapshot().entries).rows.filter((r) => r.kind === 'delegation' && (r.to === 'c-lead-2' || r.to === 'c-lead-3'));
+    assert.equal(leadFoldRows.length, 2, '不同子会话 id 的两条独立委派都保留，got ' + leadFoldRows.length);
+    // 名册内委派方块：fixture 2000(m-works) + 10000(m-works-a) + 10500(m-works-b) + 14000(lead 合并活口) = 4。
+    // c-lead-2/c-lead-3 不在 tlSynth 名册 → 无泳道不画方块（渲染层由真实形状用例 A/B 覆盖）。
+    assert.equal(delegationSquares.length, 4, '去重后名册内委派方块共 4 条，got ' + delegationSquares.length + ' times=' + JSON.stringify(delegationSquares.map((node) => [node.props['data-cabinet-timeline-event-time'], node.props['data-cabinet-timeline-event-to']])));
     // 存活槽位断言：每条活口各占其槽（方块 left = 21 + 32×槽位）。
-    const keptPulseTimes = [2000, 4000, 5000, 6500, 10000, 10500, 14000, 17000, 17500];
+    const keptPulseTimes = [2000, 4000, 5000, 6500, 10000, 10500, 14000];
     const slotLeft = (time) => (21 + 32 * keptPulseTimes.indexOf(time)) + 'px';
     const squareAt = (time) => delegationSquares.find((node) => Number(node.props['data-cabinet-timeline-event-time']) === time);
     assert.ok(squareAt(10000) && squareAt(10500), '无 ID 的两条独立委派都在场');
@@ -2968,13 +3067,11 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     assert.equal(squareAt(10500).props.style.left, slotLeft(10500), '10500 占其槽位, got ' + squareAt(10500).props.style.left);
     assert.ok(squareAt(14000), '同 delegationId 合并的活口 14000 在场');
     assert.equal(delegationSquares.filter((node) => Number(node.props['data-cabinet-timeline-event-time']) === 14500).length, 0, '14500 与 14000 同 ID 被合并，不应有方块');
-    assert.ok(squareAt(17000) && squareAt(17500), '不同 delegationId 的两条都不合并');
-    assert.equal(squareAt(17000).props.style.left, slotLeft(17000), '17000 占其槽位, got ' + squareAt(17000).props.style.left);
-    assert.equal(squareAt(17500).props.style.left, slotLeft(17500), '17500 占其槽位, got ' + squareAt(17500).props.style.left);
+    assert.ok(!squareAt(17000) && !squareAt(17500), 'c-lead-2/c-lead-3 不在名册 → 不画方块（fold 层已断言两条都保留）');
 
     // ── task-108 复审回归3：搜索前后同色（allLanes 稳定下标），普通成员不变首辅蓝 ──
     const laneIds3 = nodesOf(dedupSettled.tree, 'data-cabinet-timeline-lane').map((node) => node.props['data-cabinet-timeline-lane']);
-    assert.deepEqual(laneIds3, ['lead-session', 'm-works', 'm-quiet'], '三成员泳道齐渲染，got ' + JSON.stringify(laneIds3));
+    assert.deepEqual(laneIds3, ['lead-session', 'm-works', 'm-works-a', 'm-works-b', 'm-quiet'], '泳道齐渲染（含 task-142 新增子会话），got ' + JSON.stringify(laneIds3));
     const ringOfLane = (tree, laneId) => {
       const lane = nodesOf(tree, 'data-cabinet-timeline-lane').find((node) => node.props['data-cabinet-timeline-lane'] === laneId);
       if (!lane) return undefined;
