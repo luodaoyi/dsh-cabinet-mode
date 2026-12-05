@@ -543,26 +543,44 @@ function normalizeDistill(raw) {
  * `tool/result` (isError/error) or `turn/end` reason kind `error` sets failed;
  * `team/task` (reserved channel — no core event emits it today) upserts tasks.
  */
-function buildExperienceRecord(events, sessionId) {
-	const record = { sessionId, startedAt: null, endedAt: null, turns: 0, tools: {}, tasks: [], failed: false };
-	const taskAt = new Map();
-	for (const event of Array.isArray(events) ? events : []) {
-		if (event === null || typeof event !== 'object') continue;
-		if (typeof event.time === 'number') {
-			if (record.startedAt === null || event.time < record.startedAt) record.startedAt = event.time;
-			if (record.endedAt === null || event.time > record.endedAt) record.endedAt = event.time;
-		}
-		const data = event.data !== null && typeof event.data === 'object' ? event.data : {};
-		if (event.type === 'turn/start') record.turns += 1;
-		else if (event.type === 'tool/call' && typeof data.name === 'string' && data.name !== '') record.tools[data.name] = (record.tools[data.name] ?? 0) + 1;
-		else if (event.type === 'tool/result' && (data.error !== undefined || data.message?.isError === true)) record.failed = true;
-		else if (event.type === 'turn/end' && data.reason !== null && typeof data.reason === 'object' && data.reason.kind === 'error') record.failed = true;
-		else if (event.type === 'team/task' && typeof data.id === 'string' && data.id !== '') {
-			const status = typeof data.status === 'string' ? data.status : '';
-			if (taskAt.has(data.id)) record.tasks[taskAt.get(data.id)] = { id: data.id, status };
-			else { taskAt.set(data.id, record.tasks.length); record.tasks.push({ id: data.id, status }); }
-		}
+/** Fresh per-session aggregation state: counters only, NEVER raw events. */
+function initialExperienceState(sessionId) {
+	return { sessionId, startedAt: null, endedAt: null, turns: 0, tools: {}, tasks: [], failed: false, _taskAt: new Map() };
+}
+
+/**
+ * Incremental aggregation step: fold one slim event into the state and return
+ * the SAME state object. State holds only counters, task statuses, time
+ * extremes and the failed flag — no raw event array ever accumulates, so a
+ * long session keeps O(distinct tools + distinct tasks) memory, not O(events).
+ */
+function foldExperienceEvent(state, event) {
+	if (event === null || typeof event !== 'object' || state === null || typeof state !== 'object') return state;
+	if (typeof event.time === 'number') {
+		if (state.startedAt === null || event.time < state.startedAt) state.startedAt = event.time;
+		if (state.endedAt === null || event.time > state.endedAt) state.endedAt = event.time;
 	}
+	const data = event.data !== null && typeof event.data === 'object' ? event.data : {};
+	if (event.type === 'turn/start') state.turns += 1;
+	else if (event.type === 'tool/call' && typeof data.name === 'string' && data.name !== '') state.tools[data.name] = (state.tools[data.name] ?? 0) + 1;
+	else if (event.type === 'tool/result' && (data.error !== undefined || data.message?.isError === true)) state.failed = true;
+	else if (event.type === 'turn/end' && data.reason !== null && typeof data.reason === 'object' && data.reason.kind === 'error') state.failed = true;
+	else if (event.type === 'team/task' && typeof data.id === 'string' && data.id !== '') {
+		const status = typeof data.status === 'string' ? data.status : '';
+		const idx = state._taskAt.get(data.id);
+		if (idx !== undefined) state.tasks[idx] = { id: data.id, status };
+		else { state._taskAt.set(data.id, state.tasks.length); state.tasks.push({ id: data.id, status }); }
+	}
+	return state;
+}
+
+/** Build a sink record from aggregation state (strips the internal task index). */
+function buildExperienceRecord(events, sessionId) {
+	const state = Array.isArray(events)
+		? events.reduce((acc, event) => foldExperienceEvent(acc, event), initialExperienceState(sessionId))
+		: (events !== null && typeof events === 'object' && 'turns' in events ? events : initialExperienceState(sessionId));
+	const { _taskAt, ...record } = state;
+	void _taskAt;
 	return record;
 }
 
@@ -658,28 +676,56 @@ function slimDistillEvent(event) {
  * Mount the distill subscriptions. Disabled config → returns a noop disposer
  * WITHOUT touching ctx.on (zero overhead when off).
  */
+/**
+ * Ownership whitelist: collect ONLY sessions whose owner is verifiable from
+ * host fields. Accepted signals (all host-provided, never inferred):
+ *  - session.agentPreset === 'cabinet' (dsh-session SessionHeader.agentPreset,
+ *    see @deepseek-ai/dsh-session/lib/types/types.d.ts:99 — the cabinet preset
+ *    is the only preset this plugin's members run under);
+ *  - session.meta.agentPreset === 'cabinet' (meta-carried variant);
+ *  - session.teamId / session.meta.teamId set (agent-team sessions created for
+ *    this cabinet's spawn_teammate members).
+ * Anything else — including sessions with no readable owner fields — is
+ * skipped and counted; the counter is exposed on the disposer for diagnostics.
+ * Rationale: a shared profile hosts many sessions; leaking a plain session's
+ * IDs/timings/tool stats to a configured endpoint is a privacy regression.
+ */
+function isCabinetOwnedSession(session) {
+	if (session === null || typeof session !== 'object') return false;
+	if (session.agentPreset === 'cabinet' || session.meta?.agentPreset === 'cabinet') return true;
+	if (typeof session.teamId === 'string' && session.teamId !== '') return true;
+	if (typeof session.meta?.teamId === 'string' && session.meta.teamId !== '') return true;
+	return false;
+}
+
 function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 	const live = readField(config, 'distill');
 	const policy = normalizeDistill(isNonEmptyObject(live) ? live : fallback);
 	if (policy === null) return () => {};
-	const perSession = new Map();
+	// Incremental aggregation state per cabinet session: counters only.
+	const states = new Map();
+	const counters = { skippedUnknownOwner: 0, collected: 0 };
 	const onEvent = (session, event) => {
 		try {
+			if (!isCabinetOwnedSession(session)) { counters.skippedUnknownOwner += 1; return; }
 			const slim = slimDistillEvent(event);
 			if (slim === undefined) return;
-			const id = session?.id ?? '(unknown)';
-			let entry = perSession.get(id);
-			if (entry === undefined) { entry = []; perSession.set(id, entry); }
-			entry.push(slim);
+			const id = session?.id;
+			if (typeof id !== 'string' || id === '') { counters.skippedUnknownOwner += 1; return; }
+			let state = states.get(id);
+			if (state === undefined) { state = initialExperienceState(id); states.set(id, state); }
+			foldExperienceEvent(state, slim);
+			counters.collected += 1;
 		} catch { /* collection never breaks the event stream */ }
 	};
 	const onDisposed = (session) => {
 		try {
-			const id = session?.id ?? '(unknown)';
-			const events = perSession.get(id);
-			perSession.delete(id);
-			if (events === undefined) return;
-			const record = buildExperienceRecord(events, id);
+			const id = session?.id;
+			if (typeof id !== 'string' || id === '') return;
+			const state = states.get(id);
+			states.delete(id);
+			if (state === undefined) return;
+			const record = buildExperienceRecord(state, id);
 			void Promise.resolve(sinkExperience(record, policy, { warn })).catch((error) => {
 				try { warn?.(`cabinet-distill: sink rejected: ${String(error)}`); } catch { /* noop */ }
 			});
@@ -687,15 +733,31 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 			try { warn?.(`cabinet-distill: dispose failed: ${String(error)}`); } catch { /* noop */ }
 		}
 	};
-	let offEvent;
-	let offDisposed;
-	try { offEvent = ctx.on('session/event', onEvent, { global: true }); } catch { offEvent = undefined; }
-	try { offDisposed = ctx.on('session/disposed', onDisposed, { global: true }); } catch { offDisposed = undefined; }
-	return () => {
-		try { offEvent?.(); } catch { /* already disposed */ }
-		try { offDisposed?.(); } catch { /* already disposed */ }
-		perSession.clear();
+	// Both subscriptions share one disposer set: if EITHER registration throws,
+	// roll back the one already registered and warn exactly once, so a partial
+	// mount never keeps collecting into an unbalanced listener pair.
+	const disposers = [];
+	let registrationError;
+	try {
+		disposers.push(ctx.on('session/event', onEvent, { global: true }));
+	} catch (error) { registrationError = error; }
+	if (registrationError === undefined) {
+		try {
+			disposers.push(ctx.on('session/disposed', onDisposed, { global: true }));
+		} catch (error) { registrationError = error; }
+	}
+	if (registrationError !== undefined) {
+		for (const dispose of disposers) { try { dispose?.(); } catch { /* already disposed */ } }
+		states.clear();
+		try { warn?.(`cabinet-distill: subscription failed (${String(registrationError?.message ?? registrationError)}), rolled back`); } catch { /* warn must never throw */ }
+		return () => {};
+	}
+	const dispose = () => {
+		for (const off of disposers) { try { off?.(); } catch { /* already disposed */ } }
+		states.clear();
 	};
+	dispose.counters = counters;
+	return dispose;
 }
 
 /** Host plugin entry. */
@@ -876,4 +938,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, initialExperienceState, foldExperienceEvent, isCabinetOwnedSession, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
