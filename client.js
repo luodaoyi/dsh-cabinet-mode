@@ -2885,20 +2885,23 @@ window.__ModuleLoader__.load({
 					push({ kind, time: event.time, seq: event.seq, text, tools: [], taskId: typeof data.taskId === 'string' && data.taskId !== '' ? data.taskId : undefined, from: from !== '' ? from : undefined, fromName: source && typeof source.senderName === 'string' && source.senderName !== '' ? source.senderName : undefined, pulse: from !== '' });
 					continue;
 				}
-				// 委派：subagent/catalog（创建子会话）与 team/member（入册）都记一次，
-				// 时间线按 from→to 去重（3 秒窗）。两端都在名册里才画线。
+				// 委派：subagent/catalog（创建子会话）与 team/member（入册）都记一次。
+				// 关联依据是**子会话 id**（catalog.childId === member.member.id，同一个
+				// SessionId），不是时间窗——两次独立委派必然产生两个不同 childId；
+				// 若将来宿主改载荷形状（如换掉 childId），此判据须重新评估。
+				// 两端都在名册里才画线。
 				if (type === 'subagent/catalog') {
 					const child = typeof data.childId === 'string' ? data.childId : '';
 					if (child === '') continue;
 					const at = typeof data.childCreatedAt === 'number' && data.childCreatedAt > 0 ? data.childCreatedAt : event.time;
-					push({ kind: 'delegation', time: at, seq: event.seq, text: typeof data.label === 'string' ? data.label : '', tools: [], to: child, origin: 'catalog', delegationId: typeof data.delegationId === 'string' && data.delegationId !== '' ? data.delegationId : undefined, pulse: true });
+					push({ kind: 'delegation', time: at, seq: event.seq, text: typeof data.label === 'string' ? data.label : '', tools: [], to: child, origin: 'catalog', delegationId: child, pulse: true });
 					continue;
 				}
 				if (type === 'team/member') {
 					const roster = data.member && typeof data.member === 'object' ? data.member : null;
 					const child = roster && typeof roster.id === 'string' ? roster.id : '';
 					if (child === '') continue;
-					push({ kind: 'delegation', time: event.time, seq: event.seq, text: typeof roster.name === 'string' ? roster.name : '', tools: [], to: child, origin: 'roster', delegationId: typeof data.delegationId === 'string' && data.delegationId !== '' ? data.delegationId : undefined, pulse: true });
+					push({ kind: 'delegation', time: event.time, seq: event.seq, text: typeof roster.name === 'string' ? roster.name : '', tools: [], to: child, origin: 'roster', delegationId: child, pulse: true });
 					continue;
 				}
 				if (type === 'tool/call') {
@@ -2952,7 +2955,9 @@ window.__ModuleLoader__.load({
 				const exactOwner = tool.step === null ? owner : byStep.get(tool.step);
 				if (exactOwner !== undefined) exactOwner.tools.push(tool);
 			}
-			rows.push(...messages.filter(message => message.text !== '' || message.tools.length > 0));
+			// 缺标题不丢：委派/投递/办结是协作事件，即使 text 为空也必须留在折叠里
+			//（label/name 为空是合法宿主事件，不能因空标题被过滤掉）。
+			rows.push(...messages.filter(message => message.kind === 'delegation' || message.pulse === true || message.text !== '' || message.tools.length > 0));
 			const attached = new Set();
 			for (const row of rows) for (const tool of Array.isArray(row.tools) ? row.tools : []) attached.add(tool.callId);
 			const leftovers = tools.filter((tool) => !attached.has(tool.callId));
@@ -5986,11 +5991,11 @@ return {
 					const rawPulse = [];
 					for (const member of allLanes) for (const item of pulseOf(member)) rawPulse.push(item);
 					rawPulse.sort((left, right) => left.time - right.time || left.seq - right.seq);
-					// 一次委派同时产生 catalog 与 member 两条事件（相隔可达数秒）：
-					// 只有同一 from→to、origin 不同、距锚点在窗口内的两条才配成一条；
-					// 复审 2026-12-02：只在两条委派携带相同非空 delegationId 时合并
-					//（catalog/roster 是同一次委派的两条记录）；没有共同 ID 一律保留，
-					// 不再按 (from,to)+origin+时间窗启发式合并——窗口会误并两次独立委派。
+					// 一次委派同时产生 catalog 与 member 两条事件（相隔可达数秒）。
+					// 复审 2026-12-04：去重键 = delegationId（子会话 id），同 ID 只留最早
+					// 一条（rawPulse 已按 time/seq 升序，首见即最早，槽位取最早时间）；
+					// 不同 ID 一律保留；没有 ID 的一律保留、绝不合并。禁止恢复
+					// (from,to)+3000ms 时间窗启发式——窗口会误并两次独立委派。
 					const seenDelegationIds = new Set();
 					const kept = [];
 					for (const item of rawPulse) {
