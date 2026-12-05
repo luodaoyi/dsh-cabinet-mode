@@ -834,7 +834,7 @@ assert.ok(sweepBody && !sweepBody.includes('conic-gradient'), 'the sweep rule bo
 // Historical tokens cannot be repriced using a current model selection.
 for (const model of ['deepseek-chat', 'auto/deepseek-v4.1-flash', 'xiaomi/mimo-v2.6-flash', 'openai-codex/gpt-5.x']) {
   const card = elements(client.MemberCard({ member: { id: 'cost', name: 'cost', phase: 'active' }, model,
-    usage: { tokens: 1000000, buckets: { uncachedInputTokens: 1000000 } }, statusLabel: s => s, t: zhT }));
+    usage: { tokens: 1000000 }, statusLabel: s => s, t: zhT }));
   assert.ok(!card.some(node => node.props?.key === 'cost'), 'no unsupported currency estimate for ' + model);
 }
 assert.ok(pulseCss.includes('will-change:offset-distance'), 'the dot hints only its animated offset distance');
@@ -4358,3 +4358,31 @@ const aliasLeadCard = aliasNodes.find((node) => String(node.props?.className || 
 assert.ok(aliasLeadCard, 'the lead card renders under an alias name');
 assert.equal(aliasLeadCard.props['data-cabinet-sweep'], '1', 'lead card is live (in_progress task) — same signal the overview count uses');
 console.log('PASS task-144: alias lead + owner=lead + no running marker -> overview running 1, lead card live and its scopes row agree (memberOwnsTask shared everywhere)');
+
+// --- task-151：首辅以「内阁大学士」出现，任务 ownerName 挂同系别名「大学士」 ---
+// 两词都在 BUREAUX lead 9 项表内、旧 3 项表外；且 owner ≠ 成员名——若同名会在
+// memberOwnsTask 第一步（owner===member.name）短路，反向验证（把表改回 3 项）永不红。
+const dsxTeam = { members: [
+  { id: 'sess-dsx', name: '内阁大学士', role: 'lead', phase: 'active' },
+  { id: 'm-hanlin', name: 'hanlin-bianxiu', role: 'mate', phase: 'active' },
+], tasks: [{ id: 't-dsx', ownerName: '大学士', subject: 'S', status: 'in_progress', writeScopes: ['client.js'] }] };
+const dsxNodes = elements(client.CabinetPanel({
+  sessionId: 'sess-dsx',
+  useSession: (select) => select({}),
+  useSessions: (select) => select({ projectionsBySession: { 'sess-dsx': { values: { agentTeam: dsxTeam } } } }),
+  useSessionStatus: (select) => select(new Map()),
+  t: (key) => client.zh[key] || key,
+}));
+const dsxOverview = dsxNodes.find((node) => node.props?.['data-cabinet-team-overview'] === '1');
+assert.ok(dsxOverview, 'overview renders for the 内阁大学士 lead team');
+const dsxRunning = dsxNodes.find((node) => node.props && 'data-cabinet-team-running' in node.props);
+assert.equal(dsxRunning.props['data-cabinet-team-running'], '1', 'owner=大学士 is live for the alias lead — overview counts it');
+const dsxScopeRows = dsxNodes.filter((node) => node.props?.['data-cabinet-member-scopes'] !== undefined);
+assert.equal(dsxScopeRows.length, 1, 'the lead card resolves the 大学士-owned task (no 未分派)');
+assert.ok(JSON.stringify(dsxScopeRows[0]).includes('client.js'), 'writeScopes row renders on the lead card');
+const dsxLeadCard = dsxNodes.find((node) => String(node.props?.className || '').includes('cabinet-card-lead'));
+assert.ok(dsxLeadCard, 'lead card renders for the alias lead');
+assert.equal(dsxLeadCard.props['data-cabinet-sweep'], '1', 'lead card live signal agrees with the overview count');
+const dsxBureau = dsxNodes.find((node) => node.props?.['data-cabinet-member-bureau'] === '内阁首辅');
+assert.ok(dsxBureau, 'BUREAUX labels the alias lead 工牌 as 内阁首辅');
+console.log('PASS task-151: alias lead 内阁大学士 owns ownerName=大学士 via the single BUREAUX lead table — card, bureau label and overview count agree');
