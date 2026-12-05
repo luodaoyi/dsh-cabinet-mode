@@ -3395,18 +3395,23 @@ window.__ModuleLoader__.load({
 			return best;
 		}
 
-		// 归属唯一口径（task-144）：首辅卡、团队总览运行中计数、泳道 taskCount 都走
-		// 这里。双身份：任务板可能存显示名或成员 id，两者都算；规范 id 'lead' 只归
-		// 首辅——首辅以别名出现（role==='lead'、id==='lead'、命中首辅别名表）时，
-		// owner='lead' 的任务仍归首辅卡，卡片与总览不再各数各的。
-		const LEAD_OWNERSHIP_ALIASES = new Set(['lead', '首辅', '内阁首辅']);
+		// 归属唯一口径（task-144/task-151）：首辅卡、团队总览运行中计数、泳道 taskCount
+		// 都走这里。双身份：任务板可能存显示名或成员 id，两者都算。首辅别名只有一份
+		// 真源——BUREAUX 的 lead 项（与 index.js:52 同源），这里仅缓存、不再自抄：
+		// 自抄的第三份会和 BUREAUX 漂移，表外别名（如「大学士」）会「工牌标内阁首辅、
+		// 归属却判不上」→ 任务掉进未分派（task-151 深审）。
+		const LEAD_BUREAU_ALIASES = new Set(
+			((BUREAUX.find((bureau) => bureau.key === 'lead') || { aliases: [] }).aliases) || []
+		);
 		function memberOwnsTask(member, task, leadSessionId) {
 			if (member === undefined || member === null || task === undefined || task === null) return false;
 			const owner = task.ownerName;
 			if (typeof owner !== 'string' || owner === '') return false;
 			if (owner === member.name || owner === member.id) return true;
-			if (owner !== 'lead') return false;
-			if (member.role === 'lead' || member.id === 'lead' || LEAD_OWNERSHIP_ALIASES.has(member.name)) return true;
+			// owner 是首辅身份（规范 id 或首辅别名，查 BUREAUX 真源）才继续；
+			// 其余 owner 只按显示名/成员 id 归属，与别名表无关。
+			if (owner !== 'lead' && !LEAD_BUREAU_ALIASES.has(owner)) return false;
+			if (member.role === 'lead' || member.id === 'lead' || LEAD_BUREAU_ALIASES.has(member.name)) return true;
 			// 未显式标 mate 的当前绑定会话兜底；显式阁臣绝不冒领首辅任务。
 			return typeof leadSessionId === 'string' && leadSessionId !== '' && member.id === leadSessionId && member.role !== 'mate';
 		}
@@ -3608,8 +3613,7 @@ window.__ModuleLoader__.load({
 					segments: sum > 0 ? parts.map((part) => ({ key: part.key, ratio: part.value / sum })) : []
 				};
 			}
-			// 4 桶原样带给费用估算（costOf 只认真实分项，不拿合计拆桶瞎算）。
-			return { tokens, elapsedMs, context, buckets: source.tokenUsage?.totals ?? source.tokenUsage };
+			return { tokens, elapsedMs, context };
 		}
 
 		/**
@@ -7402,7 +7406,6 @@ window.__ModuleLoader__.load({
 			'task.unassigned': '未分派',
 			'usage.tokens': 'token',
 			'usage.elapsed': '耗时',
-			'usage.costNoRate': '暂无该模型公开单价，不估算',
 			'usage.context': '上下文',
 			'usage.team': '团队合计（含首辅）',
 			'usage.none': '—',
@@ -7577,7 +7580,6 @@ window.__ModuleLoader__.load({
 			'task.unassigned': 'unassigned',
 			'usage.tokens': 'tokens',
 			'usage.elapsed': 'elapsed',
-			'usage.costNoRate': 'No public list price for this model, not estimated',
 			'usage.context': 'context',
 			'usage.team': 'team total (incl. lead)',
 			'usage.none': '—',
