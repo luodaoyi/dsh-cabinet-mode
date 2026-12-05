@@ -5750,7 +5750,7 @@ window.__ModuleLoader__.load({
 					// 与事件数是真实计数——缺的不编。
 					const model = modelOf(member.id);
 					const usage = usageOfMember(member);
-					const taskCount = tasks.filter((task) => task !== null && task !== undefined && task.ownerName === (member.name || member.id)).length;
+					const taskCount = tasks.filter((task) => task !== null && task !== undefined && (task.ownerName === member.name || task.ownerName === member.id)).length;
 					const canOpen = typeof openMemberSession === 'function' && openableMember(member);
 					return h('div', {
 						key: member.id,
@@ -5869,11 +5869,17 @@ window.__ModuleLoader__.load({
 			const unassigned = tasks.filter((task) => !task.ownerName);
 			const leadOwn = tasks.filter((task) => task.ownerName !== undefined && isLeadTask(task));
 
-			const ownerMemberOf = (task) => (task && task.ownerName && !isLeadTask(task) ? memberByName.get(task.ownerName) : undefined);
+			const ownerMemberOf = (task) => {
+				if (!task || !task.ownerName || isLeadTask(task)) return undefined;
+				const byName = memberByName.get(task.ownerName);
+				if (byName !== undefined) return byName;
+				return members.find((m) => m !== null && m !== undefined && m.id === task.ownerName);
+			};
 			const openOwnerSession = (task) => openMemberSession(ownerMemberOf(task));
 			// Per-task opener handed to TaskLine: null means "do not bind".
 			const ownerOpener = (task) => (openableMember(ownerMemberOf(task)) ? openOwnerSession : null);
 			const rosterNames = new Set(mates.map((member) => member.name));
+			for (const member of mates) rosterNames.add(member.id);
 			const foreignOwners = [];
 			for (const task of tasks) {
 				if (typeof task.ownerName !== 'string' || task.ownerName === '' || isLeadTask(task)) continue;
@@ -5948,7 +5954,7 @@ window.__ModuleLoader__.load({
 			const overviewLiveOf = (member) => {
 				if (member === undefined || member === null || member.phase !== 'active') return false;
 				if (runningOf(member.id) === true) return true;
-				const own = tasks.filter((task) => task !== undefined && task !== null && task.ownerName === member.name);
+				const own = tasks.filter((task) => task !== undefined && task !== null && (task.ownerName === member.name || task.ownerName === member.id));
 				const at = activeTaskOf(own);
 				return at !== null && at !== undefined && at.status === 'in_progress';
 			};
@@ -6017,7 +6023,10 @@ window.__ModuleLoader__.load({
 					if (cell.member !== undefined) {
 						const member = cell.member;
 						const memberRunning = runningOf(member.id);
-						const own = tasks.filter((task) => task.ownerName === member.name);
+						// Owner identity is dual: task boards store either the display
+						// name or the member id (deploy: owner=probe-mate = id), so both
+						// must resolve or the card shows idle with no scopes row.
+						const own = tasks.filter((task) => task !== null && task !== undefined && (task.ownerName === member.name || task.ownerName === member.id));
 						content = h(MemberCard, {
 							member,
 							running: memberRunning,
