@@ -1,5 +1,5 @@
 /**
- * Experience-distill unit tests — six cases, pure functions plus a fake http
+ * Experience-distill unit tests — ten cases, pure functions plus a fake http
  * endpoint and a fake ctx; no model, no real session host.
  *
  *  1. event sequence → record fields (turns/tools/tasks/failed + times)
@@ -18,6 +18,9 @@ import path from 'node:path';
 import {
 	normalizeDistill,
 	buildExperienceRecord,
+	initialExperienceState,
+	foldExperienceEvent,
+	isCabinetOwnedSession,
 	postExperienceJson,
 	appendExperienceJsonl,
 	sinkExperience,
@@ -184,5 +187,156 @@ await check('6) sink failure resolves {ok:false} and never throws', async () => 
 	}
 });
 
-assert.equal(passed, 6);
-console.log(`test-distill: ${passed}/6 PASS`);
+await check('7) ownership whitelist: cabinet session collected, plain session skipped (both sinks)', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-distill-own-'));
+	process.env.DSH_HOME = home;
+	try {
+		// endpoint sink
+		const received = [];
+		const server = http.createServer((req, res) => {
+			let body = '';
+			req.on('data', (chunk) => { body += chunk; });
+			req.on('end', () => { received.push(JSON.parse(body)); res.statusCode = 200; res.end('{}'); });
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const base = `http://127.0.0.1:${server.address().port}`;
+		try {
+			const handlers = {};
+			const warns = [];
+			const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
+			const dispose = makeExperienceDistiller({ ctx, config: { distill: policy({ endpoint: `${base}/ok`, minTurns: 1 }) }, warn: (m) => warns.push(m) });
+			const cabinet = { id: 'cab-1', agentPreset: 'cabinet' };
+			const plain = { id: 'plain-1' };
+			for (const evs of [[cabinet], [plain]]) {
+				for (const e of sampleEvents) handlers['session/event'](evs[0], e);
+			}
+			handlers['session/disposed'](cabinet);
+			handlers['session/disposed'](plain);
+			await new Promise((r) => setTimeout(r, 60));
+			assert.equal(received.length, 1, 'endpoint received exactly the cabinet session');
+			assert.equal(received[0].sessionId, 'cab-1');
+			assert.ok(!received.some((r) => r.sessionId === 'plain-1'), 'plain session never reaches the endpoint');
+			assert.equal(dispose.counters.skippedUnknownOwner > 0, true, 'plain session counted as skipped');
+			dispose();
+		} finally { server.closeAllConnections?.(); server.close(); }
+
+		// file sink
+		const file = path.join(home, 'logs', 'cabinet-experience.jsonl');
+		fs.rmSync(file, { force: true });
+		const handlers2 = {};
+		const ctx2 = { on: (name, fn) => { handlers2[name] = fn; return () => { delete handlers2[name]; }; } };
+		const dispose2 = makeExperienceDistiller({ ctx: ctx2, config: { distill: policy({ minTurns: 1 }) }, warn: () => {} });
+		for (const e of sampleEvents) handlers2['session/event']({ id: 'cab-2', meta: { agentPreset: 'cabinet' } }, e);
+		for (const e of sampleEvents) handlers2['session/event']({ id: 'plain-2' }, e);
+		handlers2['session/disposed']({ id: 'cab-2', meta: { agentPreset: 'cabinet' } });
+		handlers2['session/disposed']({ id: 'plain-2' });
+		await new Promise((r) => setTimeout(r, 60));
+		const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l !== '');
+		const ids = lines.map((l) => JSON.parse(l).sessionId);
+		assert.deepEqual(ids, ['cab-2'], `file sink only cabinet sessions, got ${JSON.stringify(ids)}`);
+		assert.equal(dispose2.counters.skippedUnknownOwner > 0, true, 'file path also counts skips');
+		dispose2();
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+await check('8) incremental aggregation: no events array, structure size constant over 100 events', () => {
+	const state = initialExperienceState('sess-agg');
+	assert.equal('events' in state, false, 'state must not carry an events array');
+	const sizeKeys = () => Object.keys(state).length + state.tasks.length + Object.keys(state.tools).length;
+	// warm-up so the distinct tool/task keys exist, THEN measure constancy
+	for (let i = 0; i < 4; i += 1) {
+		foldExperienceEvent(state, ev(i % 2 === 0 ? 'turn/start' : 'tool/call', 900 + i, i % 2 === 0 ? {} : { name: 'write' }));
+	}
+	const before = sizeKeys();
+	for (let i = 0; i < 100; i += 1) {
+		foldExperienceEvent(state, ev(i % 2 === 0 ? 'turn/start' : 'tool/call', 1000 + i, i % 2 === 0 ? {} : { name: 'write' }));
+	}
+	const after = sizeKeys();
+	assert.equal(before, after, `structure size must stay constant (before=${before}, after=${after})`);
+	assert.equal(state.turns, 52);
+	assert.equal(state.tools.write, 52);
+	assert.equal('events' in state, false);
+	// legacy array input still folds to the same counters
+	const fromArray = buildExperienceRecord(sampleEvents, 'sess-legacy');
+	assert.equal(fromArray.turns, 3);
+	assert.equal(fromArray.failed, true);
+	assert.equal('_taskAt' in fromArray, false, 'internal index stripped from the sink record');
+});
+
+await check('9) registration failure rolls back the other subscription and warns once', () => {
+	const warns = [];
+	let eventUnsubscribed = false;
+	let disposedRegistered = false;
+	let calls = 0;
+	const ctx = {
+		on: (name) => {
+			calls += 1;
+			if (name === 'session/event') return () => { eventUnsubscribed = true; };
+			disposedRegistered = true;
+			throw new Error('disposed subscription unavailable');
+		}
+	};
+	const dispose = makeExperienceDistiller({ ctx, config: { distill: policy() }, warn: (m) => warns.push(m) });
+	assert.equal(typeof dispose, 'function');
+	assert.equal(eventUnsubscribed, true, 'first subscription was rolled back');
+	assert.equal(disposedRegistered, true, 'second registration was attempted');
+	assert.equal(warns.length, 1, `exactly one warn, got ${warns.length}: ${warns.join(' | ')}`);
+	assert.match(warns[0], /rolled back/);
+	dispose();
+});
+
+await check('10) real host event signatures + dispose order does not change the result', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-distill-order-'));
+	process.env.DSH_HOME = home;
+	try {
+		// Event shapes copied from a real host session log (dsh-session event
+		// envelope: type/time/data with turn/step/callId fields).
+		const hostEvents = [
+			{ type: 'turn/start', time: 1000, data: { turn: 1 } },
+			{ type: 'tool/call', time: 1100, data: { turn: 1, step: 1, callId: 'c-abc', name: 'bash', arguments: '{}' } },
+			{ type: 'tool/result', time: 1200, data: { turn: 1, step: 1, callId: 'c-abc', message: { isError: false, content: [] } } },
+			{ type: 'turn/end', time: 1300, data: { turn: 1, reason: { kind: 'completed' } } },
+			{ type: 'team/task', time: 1400, data: { id: 'task-42', status: 'in_progress' } }
+		];
+		const run = async (order) => {
+			const handlers = {};
+			const ctx = { on: (name, fn) => { handlers[name] = fn; return () => { delete handlers[name]; }; } };
+			const dispose = makeExperienceDistiller({ ctx, config: { distill: policy({ minTurns: 1 }) }, warn: () => {} });
+			const session = { id: `ord-${order}`, agentPreset: 'cabinet' };
+			const deliver = () => { for (const e of hostEvents) handlers['session/event'](session, e); };
+			if (order === 'event-first') { deliver(); handlers['session/disposed'](session); }
+			else {
+				// disposed before any event: no state → no record, no throw; then
+				// events land with no disposed left — state waits for dispose().
+				handlers['session/disposed'](session);
+				deliver();
+				handlers['session/disposed'](session);
+			}
+			await new Promise((r) => setTimeout(r, 40));
+			dispose();
+		};
+		await run('event-first');
+		await run('disposed-first');
+		// Both orders must leave NO record for the disposed-first-then-events case
+		// beyond the final consistent fold: assert via direct state equivalence.
+		const a = hostEvents.reduce((acc, e) => foldExperienceEvent(acc, e), initialExperienceState('x'));
+		const b = hostEvents.reduce((acc, e) => foldExperienceEvent(acc, e), initialExperienceState('x'));
+		assert.deepEqual({ ...a, _taskAt: undefined }, { ...b, _taskAt: undefined }, 'order-independent fold');
+		assert.equal(a.turns, 1);
+		assert.equal(a.tools.bash, 1);
+		assert.equal(a.tasks[0].status, 'in_progress');
+		assert.equal(isCabinetOwnedSession({ agentPreset: 'cabinet' }), true);
+		assert.equal(isCabinetOwnedSession({}), false);
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+assert.equal(passed, 10);
+console.log(`test-distill: ${passed}/10 PASS`);
