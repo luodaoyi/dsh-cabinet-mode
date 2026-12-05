@@ -2882,6 +2882,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     const meta0 = findNodes([lanes[0]], (node) => node.props?.['data-cabinet-timeline-lane-meta'] !== undefined)[0];
     assert.ok(meta0, 'the head block carries the meta line (data-cabinet-timeline-lane-meta)');
     assert.ok(flatText(meta0).includes('个任务') && flatText(meta0).includes('个事件'), 'meta counts tasks and events, got: ' + JSON.stringify(flatText(meta0)));
+    assert.ok(flatText(meta0).length > 0, 'lane meta text is non-empty before the money check, got: ' + JSON.stringify(flatText(meta0)));
     assert.ok(flatText(meta0).indexOf('¥') === -1, 'no money shows in the lane meta, got: ' + JSON.stringify(flatText(meta0)));
     assert.equal(lanes[0].props.style.minHeight, 64, 'lane rows are 64px tall, got ' + lanes[0].props.style.minHeight);
     assert.ok(typeof lanes[0].props.style.borderBottom === 'string' && lanes[0].props.style.borderBottom.includes('1px'), 'lanes keep a 1px separator');
@@ -2898,6 +2899,11 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     assert.equal(chip.props['data-cabinet-timeline-task-chip'], '7', 'the chip carries its task id');
     assert.ok(flatText(chip).includes('7'), 'the chip renders the task number, got: ' + JSON.stringify(flatText(chip)));
     assert.ok(typeof chip.props.style.left === 'string' && /px$/.test(chip.props.style.left), 'the chip is absolutely positioned in the event slots, got ' + chip.props.style.left);
+    // 槽位值 = xOfIndex(i) - 15，xOfIndex(i) = 16 + i*32 + 16；i = 脉冲轴上早于
+    // 开工时刻(1600)的事件数。脉冲轴只收委派(2000)/投递(4000)/办结(5000)，
+    // 普通消息与 team/task 不上轴（见 fixture 注释）。
+    const chipExpectedIndex = [2000, 4000, 5000].filter((time) => time < 1600).length;
+    assert.equal(chip.props.style.left, 16 + chipExpectedIndex * 32 + 32 / 2 - 15 + 'px', 'chip sits exactly on the 开工 slot (xOfIndex - 15), got ' + chip.props.style.left);
 
     // 工具条：搜索与最早/最新在位；状态存 panelRef，不进条件分支 hooks。
     assert.equal(nodesOf(tlView.tree, 'data-cabinet-timeline-toolbar').length, 1, 'the timeline toolbar renders');
@@ -2910,14 +2916,13 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     assert.ok(pagerButton, 'hasMore 的 lead 记录渲染「可加载更早」按钮');
     const groupState = groupSlots.map((slot) => slot && slot.current)
       .find((candidate) => candidate && candidate.records && typeof candidate.records.get === 'function' && candidate.views && typeof candidate.views.get === 'function');
-    if (!groupState) console.error('SLOTDIG ' + JSON.stringify(groupSlots.map((slot) => { const c = slot && slot.current; return c && typeof c === 'object' ? Object.keys(c).slice(0, 10).join(',') + (c.records && typeof c.records.get === 'function' ? '|maplike' : '') : String(c); })));
     assert.ok(groupState, '组状态可从持久 ref 槽读取');
     const oldAction = groupState.loadOlder;
     assert.equal(typeof oldAction, 'function', '时间线就绪后 state.loadOlder 已挂上回调');
     const pageBefore = loadOlderCalls.length;
     pagerButton.props.onClick();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.ok(loadOlderCalls.length > pageBefore, '未释放时点击「可加载更早」真的调 session.loadOlder，got ' + JSON.stringify(loadOlderCalls));
+    assert.equal(loadOlderCalls.length, pageBefore + 1, '未释放时点击「可加载更早」恰好调一次 session.loadOlder（底层计数），got ' + JSON.stringify(loadOlderCalls));
     groupRender({ activeTab: 'timeline', team: tlTeam, parentSessionIdHint: 'm-works' });
     assert.equal(groupState.loadOlder ?? null, null, '切首辅后旧回调从 state.loadOlder 清空');
     const rejectBefore = loadOlderCalls.length;
