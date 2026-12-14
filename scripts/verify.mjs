@@ -179,8 +179,15 @@ if (pkg) {
   if (!/GET x/.test(indexSrc) && !/tryMembership/.test(indexSrc)) problems.push('index.js does not use tryMembership for team membership');
   if (!/interpolate:\s*false/.test(indexSrc)) problems.push('index.js member section does not disable interpolation');
   if (!/cabinet:member/.test(indexSrc)) problems.push('index.js is missing the cabinet:member section name');
-  if (/DSH_HOME/.test(indexSrc)) problems.push('index.js hardcodes a DSH_HOME-relative import fallback');
-  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, no DSH_HOME path fallback)');
+  // Whitelist pinned to the one legitimate sink line (experience distill JSONL):
+  // a line carrying the home env var must BE the return of experienceFilePath(),
+  // anchored with no comment prefix. Any other read (import/require/join/comment
+  // replica) turns this red.
+  const distillSinkLine = /^\treturn path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-experience\.jsonl'\);$/;
+  const dshHomeLines = indexSrc.split('\n').filter((line) => line.includes('DSH_HOME'));
+  const misplacedDshHome = dshHomeLines.filter((line) => !distillSinkLine.test(line));
+  if (misplacedDshHome.length > 0) problems.push('index.js uses DSH_HOME outside the pinned cabinet-experience.jsonl sink line');
+  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, DSH_HOME only on the cabinet-experience.jsonl sink line)');
   else bad('index.js member injection', problems.join('; '));
 
   const injectUi = Array.isArray(pkg?.dsh?.client?.inject) && pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings');
@@ -347,10 +354,46 @@ if (existsSync(PATCH_PATH)) {
     bad('22-row plugin list order', `actual: ${pluginIds.join(',')}`);
   }
 
+  // Real-host evidence (maintainer 2026-12-04): the committed evidence file must
+  // exist with both dispatch-path sections non-empty — CI has no /tmp files, so
+  // the guard checks the in-repo excerpt instead (sanitized, host 3097).
+  const evidenceFile = join(ROOT, 'docs', 'evidence', 'cabinet-card-paths.md');
+  const evidenceProblems = [];
+  if (!existsSync(evidenceFile)) {
+    evidenceProblems.push('docs/evidence/cabinet-card-paths.md missing');
+  } else {
+    const text = readFileSync(evidenceFile, 'utf8');
+    const sections = [
+      ['path-1 new member card+onboarding', /^## 路径①[^\n]*\n([\s\S]*?)(?=^## |^# |$(?![\s\S]))/m],
+      ['path-2 missing-card report then topped-up card', /^## 路径②[^\n]*\n([\s\S]*?)(?=^## |^# |$(?![\s\S]))/m],
+    ];
+    for (const [label, re] of sections) {
+      const m = text.match(re);
+      if (!m) evidenceProblems.push(`${label}: section marker missing`);
+      else if (m[1].trim().length < 80) evidenceProblems.push(`${label}: section empty`);
+    }
+    if (!text.includes('编制卡') || !text.includes('入职包')) evidenceProblems.push('path-1 keywords 编制卡/入职包 missing');
+    if (!text.includes('缺卡七项') || !text.includes('补齐后我立即执行')) evidenceProblems.push('path-2 missing-card/top-up quotes missing');
+  }
+  // P1 packaging: the evidence file must also ship in the npm tarball, or a
+  // consumer running verify from an installed package fails the check above.
+  try {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    const filesField = Array.isArray(pkg.files) ? pkg.files : [];
+    const ships = filesField.some((entry) => entry === 'docs/evidence' || entry === 'docs/evidence/' || entry.startsWith('docs/evidence/'));
+    if (!ships) evidenceProblems.push('package.json files lacks docs/evidence — tarball would not ship the evidence file');
+  } catch (error) {
+    evidenceProblems.push(`package.json unreadable for files check: ${error.message}`);
+  }
+  if (evidenceProblems.length === 0) ok('real-host evidence: committed file has both dispatch paths (card+onboarding / missing-card report)');
+  else bad('real-host evidence', evidenceProblems.join('; '));
+
   const personaChecks = [
     ['Lead identity phrase', 'You are the Team Lead named "lead".'],
     ['teammate identity phrase', 'You are teammate "<name>".'],
     ['teammate lead phrase', 'Your Team Lead is named "lead".'],
+    ['root identity phrase (0.3)', 'You are the root agent. Your name is "lead".'],
+    ['subagent identity phrase (0.3)', 'You are a subagent delegated by agent "<parent>".'],
     ['forbids claiming Lead', '不得自称「首辅」'],
     ['Lead duties: investigate', '审题'],
     ['Lead duties: split work', '拟旨拆解'],
@@ -374,6 +417,15 @@ if (existsSync(PATCH_PATH)) {
     ['no reply refusal', '不要因阻塞而拒绝回复'],
     ['reviewer must not be author', '非作者'],
     ['no independent reviewer fallback', '找不到独立评审'],
+    ['staff card sentence', '缺项不许 spawn'],
+    ['default deny policy', '默认拒绝'],
+    ['permission red lines', '权限红线'],
+    ['onboarding pack', '入职包'],
+    ['five-part task card', '五段任务卡'],
+    ['task card completeness', '缺段不许派活'],
+    ['task card field reference', '字段见职责二'],
+    ['red line refusal semantics', '不得以拒绝为由中止整个任务'],
+    ['onboarding no memory dump', '禁止把整份记忆塞进去'],
   ];
   const personaMissing = personaChecks.filter(([, needle]) => !patchText.includes(needle)).map(([label]) => label);
   if (personaMissing.length === 0) ok('dual-identity persona keywords');
@@ -384,8 +436,46 @@ if (existsSync(PATCH_PATH)) {
   if ((patchText.match(/若实在找不到独立评审人/g) || []).length < 2) replicated.push('reviewer-absence closure must appear in both duty-7 and order-7');
   if (replicated.length > 0) bad('review gate replicated in both places', replicated.join('; '));
 
+  // Missing-card guard: the lead must top up an existing member's card before
+  // dispatch, and the member must report the gap instead of inferring scope.
+  // Both sentences are guarded verbatim — deleting either one turns this red.
+  const missingCardSentences = [
+    '须先补齐七项（名称、衙门、汇报对象、可读范围、可写范围、工具调用预算、可调用工具）并在任务书首行传达；阁臣收到无卡任务应回报「缺卡，请首辅补齐」，不得自行推定范围',
+    '本会话没有编制卡时先回报「缺卡，请首辅补齐」再开工，不得自行推定范围',
+  ];
+  const missingCardMissing = missingCardSentences.filter((needle) => !patchText.includes(needle));
+  if (missingCardMissing.length === 0) ok('missing-card path: lead tops up card + member reports gap, never infers scope');
+  else bad('missing-card path sentence', `missing ${missingCardMissing.length} of ${missingCardSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
+
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
+
+  // CI must actually run the distill tests. The gh token has no `workflow`
+  // scope, so ci.yml cannot be pushed from here (403) and the CI-side step can
+  // only be requested: package.json test chaining test-distill is the hard
+  // assertion; a ci.yml that lists test-* steps without test-distill is a
+  // warning (maintainer adds `node scripts/test-distill.mjs` beside them).
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const testScript = String(pkg?.scripts?.test ?? '');
+  if (!/test-distill/.test(testScript)) {
+    bad('package.json test chains test-distill', `scripts.test = ${JSON.stringify(testScript)} — deleting test-distill from npm test must fail here`);
+  } else {
+    ok('package.json test chains test-distill');
+  }
+  const ciPath = join(ROOT, '.github', 'workflows', 'ci.yml');
+  if (existsSync(ciPath)) {
+    const ciText = readFileSync(ciPath, 'utf8');
+    const listsTestSteps = /node\s+scripts\/test-[a-z0-9-]+\.mjs/.test(ciText);
+    if (!listsTestSteps) {
+      ok('ci.yml runs no test-* step yet — npm-test chain is sufficient (ask maintainer to add `node scripts/test-distill.mjs`)');
+    } else if (/node\s+scripts\/test-distill\.mjs/.test(ciText)) {
+      ok('ci.yml references test-distill');
+    } else {
+      warning('ci.yml lists test-* steps but omits test-distill', 'add `node scripts/test-distill.mjs` beside the other test steps (cannot be changed from this PR: token lacks workflow scope)');
+    }
+  } else {
+    ok('ci.yml absent — npm-test chain is sufficient (ask maintainer to add `node scripts/test-distill.mjs`)');
+  }
 
   const guards = [
     ["tool-bash disabled on win32", "disabled: !!js process.platform === 'win32'"],
