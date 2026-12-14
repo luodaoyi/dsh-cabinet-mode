@@ -2953,7 +2953,6 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     //    相隔 500ms → 两颗都在（时间窗启发式会把它们误并，这里必须都保留）。
     //    真实形状：两条 catalog 落在首辅日志，各自 member 入册事件紧随其后。
     // C) catalog 的 label 为空串 → 仍产出一颗（缺标题不丢）。
-    const savedLeadEntries = sources['lead-session'].getSnapshot().entries;
     const savedProbeSource = sources['m-probe'];
     sources['m-probe'] = makeSource([
       durable('assistant/message', 1, 9500, { message: { role: 'assistant', content: [{ type: 'text', text: '开工' }] } })
@@ -3430,9 +3429,8 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     // 只有缓存键纳入 lane 名称才会重建、按改名后的 roster 名重新命中。
     const rnTeamB = { ...rnTeam, members: rnTeam.members.map((m) => (m.id === 'm-spark' ? { ...m, name: 'B' } : m)) };
     const rnAfter = groupRender({ activeTab: 'timeline', team: rnTeamB });
-    // fold 不会因改名重建（entries 未动）：只有缓存键纳入 lane 名称，重建后
-    // 才按改名后的 roster 名重新命中——断言缓存确实重建了。
-    const rnAfterCache = rnAfter.tree && Object.prototype.hasOwnProperty.call(rnAfter, 'tree') ? null : null;
+    // 可观察结果：改名后 senderName=A 不再命中任何 lane（名已改 B），
+    // relay 数量归零——若旧缓存被复用，这里会误留改名前的 relay 而非 0。
     assert.equal(relaysOf(rnAfter).length, 0, '改名后 senderName=A 不再命中任何 lane（名已改 B），旧缓存若复用会误留 relay');
 
     // ── PR45 审计第 1 条：归属遍历跳过 delegation 行，其后无 step 的 tool call 归前一条 assistant ──
