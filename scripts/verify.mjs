@@ -184,7 +184,7 @@ if (pkg) {
   // anchored with no comment prefix. Any other read (import/require/join/comment
   // replica) turns this red.
   const distillSinkLine = /^\treturn path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-experience\.jsonl'\);$/;
-  const dshHomeLines = indexSrc.split('\n').filter((line) => line.includes('DSH_HOME'));
+  const dshHomeLines = indexSrc.split(/\r?\n/).filter((line) => line.includes('DSH_HOME'));
   const misplacedDshHome = dshHomeLines.filter((line) => !distillSinkLine.test(line));
   if (misplacedDshHome.length > 0) problems.push('index.js uses DSH_HOME outside the pinned cabinet-experience.jsonl sink line');
   if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, DSH_HOME only on the cabinet-experience.jsonl sink line)');
@@ -392,6 +392,8 @@ if (existsSync(PATCH_PATH)) {
     ['Lead identity phrase', 'You are the Team Lead named "lead".'],
     ['teammate identity phrase', 'You are teammate "<name>".'],
     ['teammate lead phrase', 'Your Team Lead is named "lead".'],
+    ['root identity phrase (0.3)', 'You are the root agent. Your name is "lead".'],
+    ['subagent identity phrase (0.3)', 'You are a subagent delegated by agent "<parent>".'],
     ['forbids claiming Lead', '不得自称「首辅」'],
     ['Lead duties: investigate', '审题'],
     ['Lead duties: split work', '拟旨拆解'],

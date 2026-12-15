@@ -16,6 +16,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
+	membershipOf,
+	sectionText,
+	DEFAULT_LEAD_PROMPT,
 	normalizeDistill,
 	buildExperienceRecord,
 	initialExperienceState,
@@ -603,19 +606,22 @@ await check('17) preset-missing fail-open: released agent collected + counted + 
 		const dispose = makeExperienceDistiller({ ctx, config: { distill: policy({ minTurns: 1 }) }, warn: (msg) => warns.push(String(msg)) });
 		// ① agent 已释放（无 agent/agent.ctx）、agentPreset 缺失的内阁会话 → 采集 + 计数
 		const released = { id: 'replay-1', teamId: 'team-replay' };
-		for (let i = 0; i < 3; i += 1) handlers['session/event'](released, ev('turn/start', 1000 + i, { turn: i }));
-		assert.equal(dispose.counters.collected, 3, 'released-agent session collected, got ' + dispose.counters.collected);
+		// 事件数写死成常量：计数粒度=事件数，断言不再依赖「warns 只有一条」这种间接信号。
+		const FIRST_SESSION_EVENTS = 3;
+		const SECOND_SESSION_EVENTS = 1;
+		for (let i = 0; i < FIRST_SESSION_EVENTS; i += 1) handlers['session/event'](released, ev('turn/start', 1000 + i, { turn: i }));
+		assert.equal(dispose.counters.collected, FIRST_SESSION_EVENTS, 'released-agent session collected, got ' + dispose.counters.collected);
 		// 每个事件都会过一次判定：计数按事件走（与 collected 同粒度），warn 仍只一次。
-		assert.equal(dispose.counters.unverifiedButPresetMissing, 3, 'counted per event (same granularity as collected), got ' + dispose.counters.unverifiedButPresetMissing);
+		assert.equal(dispose.counters.unverifiedButPresetMissing, FIRST_SESSION_EVENTS, 'counted once per event (same granularity as collected), got ' + dispose.counters.unverifiedButPresetMissing);
 		assert.equal(warns.filter((m) => m.includes('missing agentPreset')).length, 1, 'exactly one visible warn, got ' + warns.length);
 		// 再来一个同形状会话：warn 不重复（每会话仍计数）
 		handlers['session/event']({ id: 'replay-2', teamId: 'team-replay' }, ev('turn/start', 2000, { turn: 1 }));
-		assert.equal(dispose.counters.unverifiedButPresetMissing, 4, 'second session events also counted, got ' + dispose.counters.unverifiedButPresetMissing);
+		assert.equal(dispose.counters.unverifiedButPresetMissing, FIRST_SESSION_EVENTS + SECOND_SESSION_EVENTS, 'second session events also counted, got ' + dispose.counters.unverifiedButPresetMissing);
 		assert.equal(warns.filter((m) => m.includes('missing agentPreset')).length, 1, 'warn is once-only, got ' + warns.length);
 		// ② agentPreset='other' → 必 skip，不进 collected
 		handlers['session/event']({ id: 'foreign-1', agentPreset: 'other', teamId: 'team-f' }, ev('turn/start', 3000, { turn: 1 }));
 		assert.equal(dispose.counters.skippedUnknownOwner >= 1, true, 'foreign preset session skipped');
-		assert.equal(dispose.counters.collected, 4, 'foreign preset NOT collected, got ' + dispose.counters.collected);
+		assert.equal(dispose.counters.collected, FIRST_SESSION_EVENTS + SECOND_SESSION_EVENTS, 'foreign preset NOT collected, got ' + dispose.counters.collected);
 		dispose();
 	} finally {
 		process.env.DSH_HOME = savedHome;
@@ -640,5 +646,77 @@ await check('18) verdict export takes ctx (no hard-coded undefined): ctx reaches
 	assert.equal(typeof mod.verdictTeamCabinet, 'function', 'verdictTeamCabinet stays exported');
 });
 
-assert.equal(passed, 18);
-console.log(`test-distill: ${passed}/18 PASS`);
+await check('19) membershipOf dual-mode: tryMembership wins (0.2), subagents.rootOf/namesOf fallback (0.3), neither → empty without throwing', async () => {
+	const presets = { composedPreset: () => 'cabinet' };
+	const agent = { id: 'child-1', ctx: { tag: 'a' } };
+	// ① 0.2 path: tryMembership present (and a subagents service too — the old
+	// path must win, proven by the distinct bureau the old path returns).
+	let oldCalls = 0;
+	const ctxOld = { get: (k) => {
+		if (k === 'agentPresets') return presets;
+		if (k === 'agentTeams') return { tryMembership: () => { oldCalls += 1; return { role: 'teammate', name: '大理寺卿' }; } };
+		if (k === 'subagents') return { rootOf: () => ({ id: 'root-x' }), namesOf: () => ({ self: 'lead/工部尚书' }) };
+		return undefined;
+	} };
+	const oldText = sectionText(ctxOld, {}, agent);
+	assert.equal(oldCalls, 1, '0.2 tryMembership path invoked');
+	assert.ok(oldText.includes('【成员配置·大理寺卿】'), 'old path output wins, got: ' + JSON.stringify(oldText.slice(0, 60)));
+	// ② 0.3 path: no tryMembership → subagents rootOf/namesOf
+	const ctxRoot = { get: (k) => {
+		if (k === 'agentPresets') return presets;
+		if (k === 'agentTeams') return {};
+		if (k === 'subagents') return { rootOf: (a) => ({ id: a.id }), namesOf: () => ({ self: 'lead' }) };
+		return undefined;
+	} };
+	const leadText = sectionText(ctxRoot, {}, { id: 'root-1', ctx: { tag: 'r' } });
+	assert.ok(leadText.includes(DEFAULT_LEAD_PROMPT), 'root agent → lead block (role=lead)');
+	assert.ok(!leadText.includes('【成员配置·'), 'root agent is not given a bureau block');
+	const ctxChild = { get: (k) => {
+		if (k === 'agentPresets') return presets;
+		if (k === 'agentTeams') return {};
+		if (k === 'subagents') return { rootOf: () => ({ id: 'root-1' }), namesOf: () => ({ self: 'lead/工部尚书' }) };
+		return undefined;
+	} };
+	const childText = sectionText(ctxChild, {}, agent);
+	assert.ok(childText.includes('【成员配置·工部尚书】'), 'child self=lead/工部尚书 → role=teammate name=工部尚书, got: ' + JSON.stringify(childText.slice(0, 60)));
+	// ③ neither service → empty, never throws
+	const ctxNone = { get: (k) => (k === 'agentPresets' ? presets : undefined) };
+	assert.equal(sectionText(ctxNone, {}, agent), '', 'no agentTeams and no subagents → empty');
+	assert.equal(sectionText(ctxOld, {}, undefined), '', 'no agent → empty');
+});
+
+await check('20) membershipOf 0.3 boundaries: namesOf throw keeps rootOf role, rootOf throw keeps self role, empty self + root id → lead, missing agent.id never yields an empty name', async () => {
+	const mk = (subs) => ({ get: (k) => (k === 'subagents' ? subs : undefined) });
+	// ① namesOf 抛错：不能把 root 误判成 teammate，角色由 rootOf 兜底
+	const namesThrow = membershipOf(mk({ rootOf: () => ({ id: 'r1' }), namesOf: () => { throw new Error('namesOf boom'); } }), { id: 'r1' });
+	assert.equal(namesThrow.role, 'lead', 'namesOf throws → role still lead via rootOf, got ' + JSON.stringify(namesThrow));
+	// ② rootOf 抛错：角色由 self 判（self=lead → lead；self=lead/x → teammate）
+	assert.equal(membershipOf(mk({ rootOf: () => { throw new Error('rootOf boom'); }, namesOf: () => ({ self: 'lead' }) }), { id: 'r2' }).role, 'lead', 'rootOf throws + self=lead → lead');
+	assert.equal(membershipOf(mk({ rootOf: () => { throw new Error('rootOf boom'); }, namesOf: () => ({ self: 'lead/hanlin-bianxiu' }) }), { id: 'c2' }).role, 'teammate', 'rootOf throws + self=lead/x → teammate');
+	// ③ self 空串 + root.id === agent.id → lead
+	assert.equal(membershipOf(mk({ rootOf: () => ({ id: 'r3' }), namesOf: () => ({}) }), { id: 'r3' }).role, 'lead', 'empty self + root identity → lead');
+	// ④ agent.id 缺失 → name 不得为空串（回退占位名）
+	const noId = membershipOf(mk({ rootOf: () => undefined, namesOf: () => ({ self: '' }) }), {});
+	assert.equal(noId.name, 'teammate', 'missing agent.id → non-empty fallback name, got ' + JSON.stringify(noId));
+	assert.notEqual(noId.name, '', 'name is never the empty string');
+});
+
+await check('21) verdictTeamCabinet 0.3 fallback: subagents.rootOf verifies cabinet and fails closed on foreign preset', async () => {
+	const sess = { id: 'child-s', teamId: 'root-t', agent: { id: 'child-a' } };
+	const mkCtx = (rootPreset, rootId = 'root-t') => ({
+		get: (k) => {
+			if (k === 'agentPresets') return { composedPreset: (c) => (c.tag === 'root-ctx' ? rootPreset : undefined) };
+			if (k === 'subagents') return { rootOf: () => ({ id: rootId, ctx: { tag: 'root-ctx' } }) };
+			return undefined;
+		}
+	});
+	const owned = verdictTeamCabinet(sess, mkCtx('cabinet'));
+	assert.equal(owned.owned, true);
+	assert.equal(owned.reason, 'team-roster-preset');
+	const foreign = verdictTeamCabinet(sess, mkCtx('standard'));
+	assert.equal(foreign.owned, false);
+	assert.equal(foreign.reason, 'roster-not-cabinet-preset');
+});
+
+assert.equal(passed, 21);
+console.log(`test-distill: ${passed}/21 PASS`);

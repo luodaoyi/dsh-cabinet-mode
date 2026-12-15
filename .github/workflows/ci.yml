@@ -37,6 +37,9 @@ jobs:
       - name: Repository and package checks
         run: node scripts/verify.mjs
 
+      - name: Experience distill regressions
+        run: node scripts/test-distill.mjs
+
       - name: Script syntax checks
         shell: bash
         run: |
