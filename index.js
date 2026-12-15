@@ -284,12 +284,30 @@ function memberEntries(config) {
 function membershipOf(ctx, agent) {
 	if (agent === undefined) return undefined;
 	const teams = ctx.get('agentTeams');
-	if (teams === undefined || typeof teams.tryMembership !== 'function') return undefined;
-	try {
-		return teams.tryMembership(agent);
-	} catch {
-		return undefined;
+	if (teams !== undefined && typeof teams.tryMembership === 'function') {
+		try { return teams.tryMembership(agent); } catch { return undefined; }
 	}
+	// 0.3: agentTeams 不再提供 tryMembership，改用 subagent 树。
+	// 两处调用各自兜错，互不牵连：namesOf 抛错只丢 self（角色仍可由 rootOf 判），
+	// rootOf 抛错只丢 root 判据（角色仍可由 self 判）；两者都拿不到时按 teammate，
+	// 但 name 绝不返回空串（空名号会被 memberBlock 当成员名用）。
+	const subs = ctx.get('subagents');
+	if (subs === undefined) return undefined;
+	let self = '';
+	try {
+		const names = typeof subs.namesOf === 'function' ? subs.namesOf(agent) : undefined;
+		if (names !== undefined && names !== null && typeof names.self === 'string') self = names.self;
+	} catch { self = ''; }
+	let isRoot = self === 'lead';
+	if (!isRoot && typeof subs.rootOf === 'function') {
+		try {
+			const root = subs.rootOf(agent);
+			isRoot = root !== undefined && root !== null && typeof agent.id === 'string' && root.id === agent.id;
+		} catch { isRoot = false; }
+	}
+	const tail = self.split('/').filter((part) => part !== '').pop();
+	const name = tail !== undefined && tail !== 'lead' ? tail : (typeof agent.id === 'string' ? agent.id : '');
+	return { role: isRoot ? 'lead' : 'teammate', name: name !== '' ? name : 'teammate' };
 }
 
 /**
@@ -357,7 +375,7 @@ function memberBlock(config, member) {
 	return [
 		'【成员配置·' + MEMBER_LABELS[key] + '】',
 		...lines,
-		'身份判据以运行时给出的身份提示（如 `You are teammate "<name>".`）为准；本段只补充名号与专属提示词。'
+		'身份判据以运行时给出的身份提示为准——0.2 为 `You are teammate "<name>".`，0.3 为 `You are a subagent delegated by agent "<parent>".`；本段只补充名号与专属提示词。'
 	].join('\n');
 }
 
@@ -769,15 +787,26 @@ function verdictTeamCabinet(session, ctx) {
 		}
 	} catch { /* fall through to roster evidence */ }
 	// Evidence (b): roster root agent composes 'cabinet' (team id branded from root session).
+	// 0.2 uses agentTeams.tryMembership; 0.3 removes it and exposes subagents.rootOf.
 	try {
-		const teams = ctx.get('agentTeams');
-		if (teams !== undefined && typeof teams.tryMembership === 'function' && session.agent !== undefined) {
-			const member = teams.tryMembership(session.agent);
-			if (member !== undefined && typeof member.id === 'string' && member.id === teamId) {
-				const presets = ctx.get('agentPresets');
-				if (presets !== undefined && typeof presets.composedPreset === 'function' && member.root?.ctx !== undefined && presets.composedPreset(member.root.ctx) === 'cabinet') {
-					return { owned: true, reason: 'team-roster-preset' };
+		const presets = ctx.get('agentPresets');
+		if (presets !== undefined && typeof presets.composedPreset === 'function' && session.agent !== undefined) {
+			let rootAgent;
+			const teams = ctx.get('agentTeams');
+			if (teams !== undefined && typeof teams.tryMembership === 'function') {
+				const member = teams.tryMembership(session.agent);
+				if (member !== undefined && typeof member.id === 'string' && member.id === teamId) rootAgent = member.root;
+			} else {
+				const subs = ctx.get('subagents');
+				if (subs !== undefined && typeof subs.rootOf === 'function') {
+					const root = subs.rootOf(session.agent);
+					if (root !== undefined && root !== null && (typeof root.id !== 'string' || root.id === teamId)) rootAgent = root;
 				}
+			}
+			if (rootAgent?.ctx !== undefined) {
+				const composed = presets.composedPreset(rootAgent.ctx);
+				if (composed === 'cabinet') return { owned: true, reason: 'team-roster-preset' };
+				if (typeof composed === 'string' && composed !== '') return { owned: false, reason: 'roster-not-cabinet-preset' };
 			}
 		}
 	} catch { /* no service → cannot verify; fall through to fail-open */ }
@@ -1077,4 +1106,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
