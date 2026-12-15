@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.10.0] - 2026-12-15
+
+### Added
+- Support DSH 0.3.0 dual-mode membership (`membershipOf` and `verdictTeamCabinet` via `subagents.rootOf`/`namesOf`), `subagentCatalog` roster fallback and bureau-name admission heuristic, and dual-generation 0.2/0.3 identity phrases and `subagent`/`subagent_fork` tool names while keeping 0.2.x priority.
+- Replace the timeline pill stream with a collaboration pulse view (delegation, relay, and settlement markers landed in recipient lanes with SVG connectors and task-number track).
+- Add staff cards (bureau label, reporting line, task write-scope preview) and a collapsible team overview in the panel.
+- Add optional experience distillation (`distill`) to an HTTP endpoint or local JSONL log with per-session partial snapshots and preset ownership verification.
+- Add self-contained prompt-level review gate, permission red lines, five-part task cards, and onboarding pack rules.
+
+### Fixed
+- Render teammate cards when `agentTeam.members` contains only the lead alongside `subagentCatalog` teammates.
+- Keep the timeline search/navigation toolbar and loaded-record count sticky on horizontal scroll, and include pulse collaboration events in the loaded-record count.
+- Fix Windows CRLF line splitting in `scripts/verify.mjs` and run `node scripts/test-distill.mjs` explicitly in `.github/workflows/ci.yml`.
+
 ## [0.9.3] - 2026-11-17
 
 ### Changed
