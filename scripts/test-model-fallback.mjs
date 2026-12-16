@@ -39,6 +39,7 @@ function makeEnv(imports) {
 			if (spec === 'zod') return {z: fakeZod};
 			const entry = imports[spec];
 			if (entry instanceof Error) throw entry;
+			if (entry !== undefined && (entry === null || typeof entry !== 'object')) throw entry;
 			if (entry !== undefined) return entry;
 			throw notFound(spec);
 		},
@@ -242,6 +243,66 @@ for (const imports of [
 	assert.deepEqual(env.calls.filter(spec => spec !== 'zod'), ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session']);
 	assert.equal(env.warnings.length, 1);
 	assert.match(env.warnings[0], /other-package/);
+	assert.equal(env.registrations.length, 1);
+	passed++;
+}
+
+// 11. The store package exposes the complete record API: it wins outright and
+// the legacy dsh-session package is never imported.
+{
+	const store = legacyApi();
+	const env = makeEnv({'@deepseek-ai/dsh-session-store': store});
+	const result = await prepareModelSessionApi(env.ctx);
+	assert.ok(result, 'the complete store record API is returned');
+	assert.equal(result.Session, store.Session);
+	assert.equal(result.appendPluginRecord, store.appendPluginRecord);
+	assert.equal(result.pluginRecordOf, store.pluginRecordOf);
+	assert.equal(result.ownership, env.ownership);
+	assert.deepEqual(env.calls.filter(spec => spec !== 'zod'), ['@deepseek-ai/dsh-session-store']);
+	assert.equal(env.warnings.length, 0);
+	assert.equal(env.registrations.length, 1);
+	passed++;
+}
+
+// 12. A non-Error throw from the store import still warns with its string
+// value, then falls back to a complete legacy dsh-session module.
+{
+	const legacy = legacyApi();
+	const env = makeEnv({
+		'@deepseek-ai/dsh-session-store': 'boom',
+		'@deepseek-ai/dsh-session': legacy,
+	});
+	const result = await prepareModelSessionApi(env.ctx);
+	assert.ok(result, 'fallback succeeds after a non-Error store failure');
+	assert.equal(result.Session, legacy.Session);
+	assert.equal(result.appendPluginRecord, legacy.appendPluginRecord);
+	assert.equal(result.pluginRecordOf, legacy.pluginRecordOf);
+	assert.equal(result.ownership, env.ownership);
+	assert.deepEqual(env.calls.filter(spec => spec !== 'zod'), ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session']);
+	assert.equal(env.warnings.length, 1);
+	assert.match(env.warnings[0], /boom/);
+	assert.equal(env.registrations.length, 1);
+	passed++;
+}
+
+// 13. ERR_MODULE_NOT_FOUND for another package with a non-string specifier is
+// not a miss for the requested package: warn once, then fall back.
+{
+	const legacy = legacyApi();
+	const missing = new Error("Cannot find package '@deepseek-ai/other'");
+	missing.code = 'ERR_MODULE_NOT_FOUND';
+	missing.specifier = 42;
+	const env = makeEnv({
+		'@deepseek-ai/dsh-session-store': missing,
+		'@deepseek-ai/dsh-session': legacy,
+	});
+	const result = await prepareModelSessionApi(env.ctx);
+	assert.ok(result, 'fallback succeeds when the missing package is not the requested one');
+	assert.equal(result.Session, legacy.Session);
+	assert.equal(result.ownership, env.ownership);
+	assert.deepEqual(env.calls.filter(spec => spec !== 'zod'), ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session']);
+	assert.equal(env.warnings.length, 1);
+	assert.match(env.warnings[0], /other/);
 	assert.equal(env.registrations.length, 1);
 	passed++;
 }

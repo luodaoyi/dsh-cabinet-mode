@@ -8,7 +8,7 @@ All notable changes to this project are documented in this file.
 - Read the host session plugin-record API from `@deepseek-ai/dsh-session-store` first and keep `@deepseek-ai/dsh-session` as the legacy fallback, so member model overrides still apply on DSH 0.3.0-rc.2. Only a missing requested package is silent; transitive missing dependencies and other import failures warn once. When neither package exposes `Session`/`appendPluginRecord`/`pluginRecordOf`, no ownership projection is registered and overrides stay fail-closed.
 
 ### Tests
-- Add `scripts/test-model-fallback.mjs` (12 fake loader/registry/logger cases) and run it in `npm test` and CI.
+- Add `scripts/test-model-fallback.mjs` (15 fake loader/registry/logger cases, including the store-success path) and run it in `npm test` and CI.
 
 ## [0.10.0] - 2026-12-15
 
