@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file.
 
 ### Tests
 - Add `scripts/test-model-fallback.mjs` (15 fake loader/registry/logger cases, including the store-success path) and run it in `npm test` and CI.
+- Add a DSH 0.3.0-rc.2 leg to the CI model-compatibility matrix that runs the new `scripts/test-model-prepared-rc2.mjs` host-API suite; the 0.2.x `test-model-prepared.mjs` suite stays unchanged.
 
 ## [0.10.0] - 2026-12-15
 

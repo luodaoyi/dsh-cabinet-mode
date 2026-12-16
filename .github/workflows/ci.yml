@@ -85,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: [0.2.1-rc.5, 0.2.2-rc.1]
+        dsh: [0.2.1-rc.5, 0.2.2-rc.1, 0.3.0-rc.2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,10 +116,13 @@ jobs:
             node scripts/test-groupchat-contract-v2.mjs
             export PATH="$DSH_MODULE_ROOT/.bin:$PATH"
             node scripts/verify.mjs
+            node scripts/test-prompt-assembly.cjs
+          elif [[ "$DSH_TEST_VERSION" == "0.3.0-rc.2" ]]; then
+            node scripts/test-model-prepared-rc2.mjs
           else
             node scripts/test-model-selection.cjs
+            node scripts/test-prompt-assembly.cjs
           fi
-          node scripts/test-prompt-assembly.cjs
       - name: Deterministic loopback model-protocol fixture (not real inference)
         if: matrix.dsh == '0.2.2-rc.1'
         env:
