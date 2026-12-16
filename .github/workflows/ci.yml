@@ -40,6 +40,9 @@ jobs:
       - name: Experience distill regressions
         run: node scripts/test-distill.mjs
 
+      - name: Session record fallback regressions
+        run: node scripts/test-model-fallback.mjs
+
       - name: Script syntax checks
         shell: bash
         run: |
