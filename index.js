@@ -503,12 +503,39 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 	return dispose;
 }
 
+// A missing dependency inside a resolved package is not the same as an older
+// host that lacks the requested package itself: only the latter is expected.
+const isMissingRequestedModule = (error, name) => {
+	if (error?.code !== 'ERR_MODULE_NOT_FOUND') return false;
+	if (typeof error?.specifier === 'string') return error.specifier === name;
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	return new RegExp(`^Cannot find (?:package|module) ['\"]${escaped}['\"]`).test(String(error?.message ?? ''));
+};
+
 // Use the host's module instance and incremental projection contract. Records
 // contain only selection provenance, never provider credentials or user config.
 async function prepareModelSessionApi(ctx) {
 	const loader = ctx.get('loader'), registry = ctx.get('sessionProjections');
 	if (!loader?.import || !registry?.register) return undefined;
-	const api = await loader.import('@deepseek-ai/dsh-session');
+	const hasRecordApi = api => typeof api?.Session === 'function' && typeof api?.appendPluginRecord === 'function' && typeof api?.pluginRecordOf === 'function';
+	const warn = message => { try { ctx.logger?.warn?.(message); } catch { /* logger unavailable */ } };
+	let api;
+	try { api = await loader.import('@deepseek-ai/dsh-session-store'); }
+	catch (error) {
+		// Only a miss for the requested package itself means an older host and is
+		// silent. Transitive missing dependencies and other failures warn once, but
+		// the dsh-session fallback still gets a try.
+		if (!isMissingRequestedModule(error, '@deepseek-ai/dsh-session-store')) warn(`cabinet-ui: @deepseek-ai/dsh-session-store import failed, falling back to dsh-session: ${String(error)}`);
+	}
+	if (!hasRecordApi(api)) {
+		try { api = await loader.import('@deepseek-ai/dsh-session'); }
+		catch (error) {
+			if (!isMissingRequestedModule(error, '@deepseek-ai/dsh-session')) warn(`cabinet-ui: @deepseek-ai/dsh-session import failed: ${String(error)}`);
+		}
+	}
+	// Neither host exposes the incremental record API: fail closed with no
+	// projection registered, so callers see no session API and refuse overrides.
+	if (!hasRecordApi(api)) return undefined;
 	const { z } = await loader.import('zod');
 	const route = z.object({ provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().optional() });
 	const record = z.object({ agentId: z.string(), baseline: route, override: route, from: route, settled: z.boolean().default(false) });
