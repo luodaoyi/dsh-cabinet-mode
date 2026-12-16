@@ -1,6 +1,8 @@
 // DSH 0.3.0-rc.2 host-API suite: Sessions come from Session.fromData with
 // SessionDataService/SessionStore; run with DSH_MODULE_ROOT pointing at the
-// installed @deepseek-ai packages.
+// installed @deepseek-ai packages. That tree must be writable: the suite writes
+// a temporary export shim beside the dsh-agent-loop files and removes it in
+// finally.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

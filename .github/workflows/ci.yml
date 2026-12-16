@@ -119,9 +119,12 @@ jobs:
             node scripts/test-prompt-assembly.cjs
           elif [[ "$DSH_TEST_VERSION" == "0.3.0-rc.2" ]]; then
             node scripts/test-model-prepared-rc2.mjs
-          else
+          elif [[ "$DSH_TEST_VERSION" == "0.2.1-rc.5" ]]; then
             node scripts/test-model-selection.cjs
             node scripts/test-prompt-assembly.cjs
+          else
+            echo "::error::unsupported DSH_TEST_VERSION $DSH_TEST_VERSION"
+            exit 1
           fi
       - name: Deterministic loopback model-protocol fixture (not real inference)
         if: matrix.dsh == '0.2.2-rc.1'
