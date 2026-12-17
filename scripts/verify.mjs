@@ -450,7 +450,7 @@ if (existsSync(PATCH_PATH)) {
   // Slice-gain dispatch rule (user 2026-12-17): the lead must compute the
   // slice gain before dispatching (parallel slices only when write-exclusive
   // and each slice >= 2 steps) and may handle <=2-step micro jobs directly.
-  // Both key sentences are guarded verbatim — deleting either one turns this red.
+  // Key sentences from the cabinet dispatch rules (see sliceGainSentences below).
   // The whole passage is guarded, not just two short phrases: the gain
   // formula, the write-exclusivity ban, the authorization citation and the
   // ">2 steps still needs user consent" cross-reference must all survive
@@ -462,6 +462,7 @@ if (existsSync(PATCH_PATH)) {
     '（用户 2026-12-17 已永久授权）',
     '≤2 步的小活首辅直接办',
     '（>2 步仍须按第 3 条先获用户同意）',
+    '切片以二分为默认：优先二分出两路并行（例如两路工部），二分的收益最高；无必要不开第三路，确需 ≥3 路时须在回报中说明理由',
   ];
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
   if (sliceGainMissing.length === 0) ok('slice-gain dispatch rule: gain computed before dispatch + <=2-step micro jobs lead does directly');
