@@ -451,9 +451,17 @@ if (existsSync(PATCH_PATH)) {
   // slice gain before dispatching (parallel slices only when write-exclusive
   // and each slice >= 2 steps) and may handle <=2-step micro jobs directly.
   // Both key sentences are guarded verbatim — deleting either one turns this red.
+  // The whole passage is guarded, not just two short phrases: the gain
+  // formula, the write-exclusivity ban, the authorization citation and the
+  // ">2 steps still needs user consent" cross-reference must all survive
+  // verbatim, so deleting any one of them turns this red.
   const sliceGainSentences = [
     '派活前先算切片收益',
+    '收益＝各片并行省下的墙钟',
+    '同一文件禁止两路并行写',
+    '（用户 2026-12-17 已永久授权）',
     '≤2 步的小活首辅直接办',
+    '（>2 步仍须按第 3 条先获用户同意）',
   ];
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
   if (sliceGainMissing.length === 0) ok('slice-gain dispatch rule: gain computed before dispatch + <=2-step micro jobs lead does directly');

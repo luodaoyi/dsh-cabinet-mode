@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Add the cabinet lead rules 「派活前先算切片收益」 (compute slice gain before dispatching, write-exclusive parallel slices only) and the 「≤2 步小活亲办」 exception (the lead may handle <=2-step micro jobs directly), and strengthen the matching `scripts/verify.mjs` guard so deleting any slice-gain passage sentence fails verification.
+
 ## [0.10.0] - 2026-12-15
 
 ### Added
