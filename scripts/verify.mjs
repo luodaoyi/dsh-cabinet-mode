@@ -447,6 +447,18 @@ if (existsSync(PATCH_PATH)) {
   if (missingCardMissing.length === 0) ok('missing-card path: lead tops up card + member reports gap, never infers scope');
   else bad('missing-card path sentence', `missing ${missingCardMissing.length} of ${missingCardSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
 
+  // Slice-gain dispatch rule (user 2026-12-17): the lead must compute the
+  // slice gain before dispatching (parallel slices only when write-exclusive
+  // and each slice >= 2 steps) and may handle <=2-step micro jobs directly.
+  // Both key sentences are guarded verbatim — deleting either one turns this red.
+  const sliceGainSentences = [
+    '派活前先算切片收益',
+    '≤2 步的小活首辅直接办',
+  ];
+  const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
+  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rule: gain computed before dispatch + <=2-step micro jobs lead does directly');
+  else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
+
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
 
