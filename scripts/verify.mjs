@@ -447,25 +447,30 @@ if (existsSync(PATCH_PATH)) {
   if (missingCardMissing.length === 0) ok('missing-card path: lead tops up card + member reports gap, never infers scope');
   else bad('missing-card path sentence', `missing ${missingCardMissing.length} of ${missingCardSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
 
-  // Slice-gain dispatch rule (user 2026-12-17): the lead must compute the
-  // slice gain before dispatching (parallel slices only when write-exclusive
-  // and each slice >= 2 steps) and may handle <=2-step micro jobs directly.
-  // Key sentences from the cabinet dispatch rules (see sliceGainSentences below).
+  // Slice-gain dispatch rule (user 2026-12-17): the lead computes the slice gain
+  // before dispatching and only *parallel*-dispatches when the slices are
+  // write-exclusive and each slice >= 2 steps; <=2-step micro jobs may be
+  // executed directly without re-confirming for dispatch only.
+  // COVERAGE, stated honestly: this is a VERBATIM substring guard over the
+  // sentences listed below — it does NOT verify whole-paragraph semantics, and
+  // it does NOT assert the four routing scenarios (two-step micro job / one-member
+  // larger task / must-be-serial task / parallel write-exclusive tasks); those four
+  // are rule-text reasoning only, with no automated assertion here.
   // The key sentences below are guarded verbatim; add new ones here.
   const sliceGainSentences = [
     '派活前先算切片收益',
     '收益＝各片并行省下的墙钟',
     '收益＝各片并行省下的墙钟 −（每路冷启动约34s＋首请求约22k tokens＋任务书编制＋回报汇总）。',
-    '能切成≥2个写入互斥且每片≥2步的片才派，且同一条 assistant message 一次性全发；',
+    '能切成≥2个写入互斥且每片≥2步的片才并行派，且同一条 assistant message 一次性全发；',
     '同一文件禁止两路并行写',
-    '（用户 2026-12-17 已永久授权）',
-    '≤2 步的小活首辅直接办',
+    '此例外不替代宿主权限，也不替代原本需要的用户确认',
+    '≤2 步的小活首辅可直接执行，无需为了分派再确认',
     '（>2 步仍须按第 3 条先获用户同意）',
     '任务少首辅亲办，任务多才切片：切片以二分为默认起点，不分衙门——执行（工部）、调研（翰林院编修）、评审（大理寺卿／左都御史）都先对半分（调研按主题分半、评审按对象分半、执行按写入范围分半），由首辅汇总整理；任务够多可自然三分、四分，写入范围仍须互斥，有依赖的环节仍串行',
   ];
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rules: gain computed before dispatch + <=2-step micro jobs lead does directly + bisection-default-first slice split');
-  else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
+  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rules (verbatim substring guard, 9 sentences: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, bisection-default split) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios');
+  else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail (substring guard only: no whole-paragraph semantics, no four-scenario assertions)`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
