@@ -451,10 +451,7 @@ if (existsSync(PATCH_PATH)) {
   // slice gain before dispatching (parallel slices only when write-exclusive
   // and each slice >= 2 steps) and may handle <=2-step micro jobs directly.
   // Key sentences from the cabinet dispatch rules (see sliceGainSentences below).
-  // The whole passage is guarded, not just two short phrases: the gain
-  // formula, the write-exclusivity ban, the authorization citation and the
-  // ">2 steps still needs user consent" cross-reference must all survive
-  // verbatim, so deleting any one of them turns this red.
+  // The key sentences below are guarded verbatim; add new ones here.
   const sliceGainSentences = [
     '派活前先算切片收益',
     '收益＝各片并行省下的墙钟',
@@ -462,10 +459,10 @@ if (existsSync(PATCH_PATH)) {
     '（用户 2026-12-17 已永久授权）',
     '≤2 步的小活首辅直接办',
     '（>2 步仍须按第 3 条先获用户同意）',
-    '切片以二分为默认：优先二分出两路并行（例如两路工部），二分的收益最高；无必要不开第三路，确需 ≥3 路时须在回报中说明理由',
+    '任务少首辅亲办，任务多才切片：切片以二分为默认起点，不分衙门——执行（工部）、调研（翰林院编修）、评审（大理寺卿／左都御史）都先对半分（调研按主题分半、评审按对象分半、执行按写入范围分半），由首辅汇总整理；任务够多可自然三分、四分，写入范围仍须互斥，有依赖的环节仍串行',
   ];
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rule: gain computed before dispatch + <=2-step micro jobs lead does directly');
+  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rules: gain computed before dispatch + <=2-step micro jobs lead does directly + bisection-default-first slice split');
   else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');

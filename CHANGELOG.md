@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- Add the cabinet lead rules 「派活前先算切片收益」 (compute slice gain before dispatching, write-exclusive parallel slices only) and the 「≤2 步小活亲办」 exception (the lead may handle <=2-step micro jobs directly), and strengthen the matching `scripts/verify.mjs` guard so deleting any slice-gain passage sentence fails verification. Slice splitting defaults to bisection (「切片以二分为默认」): prefer splitting into two parallel lanes (e.g. two 工部 members) because bisecting yields the highest gain, and do not open a third lane without necessity — when ≥3 lanes are genuinely required the report must state the reason.
+- Add the cabinet lead rules 「派活前先算切片收益」 (compute slice gain before dispatching, write-exclusive parallel slices only) and the 「≤2 步小活亲办」 exception (the lead may handle <=2-step micro jobs directly), and strengthen the matching `scripts/verify.mjs` guard so deleting any slice-gain passage sentence fails verification. Slice splitting defaults to bisection as the starting point, across all bureaus (「任务少首辅亲办，任务多才切片：切片以二分为默认起点，不分衙门」): small task counts are handled by the lead personally, otherwise execution (工部), research (翰林院编修) and review (大理寺卿／左都御史) are each halved first (research by topic, review by target, execution by write scope) and the lead consolidates the results; with enough tasks it can naturally grow to three or four lanes — write scopes must stay mutually exclusive and dependent steps stay serial.
 
 ## [0.10.0] - 2026-12-15
 
