@@ -451,6 +451,11 @@ if (existsSync(PATCH_PATH)) {
   // before dispatching and only *parallel*-dispatches when the slices are
   // write-exclusive and each slice >= 2 steps; <=2-step micro jobs may be
   // executed directly without re-confirming for dispatch only.
+  // Two more guarded sentences (10 -> 12): the 门禁分工 split of gate work
+  // (author runs everything / re-check only spot-checks / final check one
+  // full run) appended as the last sentence of order-7 ①, and the whole
+  // 轮次效率四法 clause (order-11: write the task card once, reuse the
+  // same subagent, batch non-blocking suggestions, lead does <=2-step jobs).
   // COVERAGE, stated honestly: this is a VERBATIM substring guard over the
   // sentences listed below — it does NOT verify whole-paragraph semantics, and
   // it does NOT assert the four routing scenarios (two-step micro job / one-member
@@ -468,10 +473,12 @@ if (existsSync(PATCH_PATH)) {
     '（>2 步仍须按第 3 条先获用户同意）',
     '（非并行的单人委派与有依赖的串行委派不受此限，仍按第 3 条委派）',
     '任务少首辅亲办，任务多才切片：切片以二分为默认起点，不分衙门——执行（工部）、调研（翰林院编修）、评审（大理寺卿／左都御史）都先对半分（调研按主题分半、评审按对象分半、执行按写入范围分半），由首辅汇总整理；任务够多可自然三分、四分，写入范围仍须互斥，有依赖的环节仍串行',
+    '门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。',
+    '轮次效率四法：①任务书一次写全——开工前把已知要求（外部复审意见、仓库惯例、PR 元数据、门禁清单）全部灌入任务书，砍返工轮；②复用子代理——同衙多轮续用同一子代理（send_message 续聊），不重复 spawn，省冷启动约 34s＋首请求约 22k tokens；③建议攒批——非阻断建议（P2/P3 类）攒一轮一起修，不一轮一推一评；④小活亲办——≤2 步的句号、注释、元数据类按第 3 条首辅亲办，不走整轮评审。',
   ];
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rules (verbatim substring guard, 10 sentences: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, non-parallel/serial delegation clarification, bisection-default split) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios');
-  else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail (substring guard only: no whole-paragraph semantics, no four-scenario assertions)`);
+  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rules (verbatim substring guard, 12 sentences: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, non-parallel/serial delegation clarification, bisection-default split, gate-work division 门禁分工, round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios');
+  else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail (substring guard only: no whole-paragraph semantics, no four-scenario assertions; expected ${sliceGainSentences.length} sentences)`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
   else ok('persona uses no {{...}} template variables');
