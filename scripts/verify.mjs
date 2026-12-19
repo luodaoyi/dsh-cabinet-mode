@@ -483,8 +483,17 @@ if (existsSync(PATCH_PATH)) {
     '不得以不适用冒充通过；门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。②独立语义评审——',
     '轮次效率四法：①任务书一次写全——开工前把已知要求（外部复审意见、仓库惯例、PR 元数据、门禁清单）全部灌入任务书，砍返工轮；②复用子代理——同衙多轮续用同一子代理（send_message 续聊），不重复 spawn，省冷启动约 34s＋首请求约 22k tokens；③建议攒批——非阻断建议（P2/P3 类）攒一轮一起修，不一轮一推一评；④小活亲办——≤2 步的句号、注释、元数据类按第 3 条首辅亲办，不走整轮评审。',
   ];
+  // Fixed-count guard: the ok/bad messages below both read this constant, so
+  // the expected count exists in exactly one place. Deleting any needle from the
+  // array used to leave the substring guard green (the guard only checks that
+  // the *remaining* needles are present); this assertion turns that silent
+  // downgrade into a hard failure.
+  const EXPECTED_SLICE_GAIN_COUNT = 13;
+  if (sliceGainSentences.length !== EXPECTED_SLICE_GAIN_COUNT) {
+    bad('slice-gain needle count', `expected ${EXPECTED_SLICE_GAIN_COUNT} needles, actual ${sliceGainSentences.length} — a deleted needle must not silently lower the guard`);
+  }
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok('slice-gain dispatch rules (verbatim substring guard, 13 needles: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, non-parallel/serial delegation clarification, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios');
+  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${EXPECTED_SLICE_GAIN_COUNT} needles: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, non-parallel/serial delegation clarification, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios`);
   else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail (substring guard only: no whole-paragraph semantics, no four-scenario assertions; expected ${sliceGainSentences.length} sentences)`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
