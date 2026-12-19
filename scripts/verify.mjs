@@ -490,10 +490,10 @@ if (existsSync(PATCH_PATH)) {
   // downgrade into a hard failure.
   const EXPECTED_SLICE_GAIN_COUNT = 13;
   if (sliceGainSentences.length !== EXPECTED_SLICE_GAIN_COUNT) {
-    bad('slice-gain needle count', `expected ${EXPECTED_SLICE_GAIN_COUNT} needles, actual ${sliceGainSentences.length} — a deleted needle must not silently lower the guard`);
+    bad('slice-gain needle count', `expected ${EXPECTED_SLICE_GAIN_COUNT} needles, actual ${sliceGainSentences.length} — a needle was added or removed; the guard must not silently drift`);
   }
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${EXPECTED_SLICE_GAIN_COUNT} needles: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, non-parallel/serial delegation clarification, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios`);
+  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${EXPECTED_SLICE_GAIN_COUNT} needles (actual ${sliceGainSentences.length}): gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, non-parallel/serial delegation clarification, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios`);
   else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail (substring guard only: no whole-paragraph semantics, no four-scenario assertions; expected ${sliceGainSentences.length} sentences)`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
