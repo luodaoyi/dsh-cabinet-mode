@@ -156,3 +156,43 @@ assert.equal(sectionText(ctx,{members:[{key:'tongzheng',mode:'',prompt:''}]},age
 me.cancel();assert.notEqual(me.state.draft.works.model,'not-a-route');
 me.update('works',{model:''});assert.equal(await me.save(),true);assert.equal(mf.getSnapshot().value.members.find(x=>x.key==='works').model,'');
 console.log('PASS opaque IDs round-trip, failed providers isolated, invalid route rejects Save, cancel and clear persist');
+// --- member v1: custom keys, effort, avatar, limits -----------------------
+const customForm=form({members:[
+  {key:'lead',name:'',prompt:'',mode:'',model:''},
+  {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+  {key:'works',name:'',prompt:'',mode:'',model:''},
+  {key:'dali',name:'',prompt:'',mode:'',model:''},
+  {key:'yushi',name:'',prompt:'',mode:'',model:''},
+  {key:'tongzheng',name:'',prompt:'',mode:'',model:''},
+  {key:'scout-1',name:'斥候',prompt:'巡哨',mode:'custom',model:'local/x',reasoningEffort:'high',avatar:'data:image/png;base64,AAAA'},
+]},'1');
+const ce=client.createMemberEditor(customForm,()=>{});const cclose=ce.connect();
+assert.deepEqual(Object.keys(ce.state.draft),['lead','hanlin','works','dali','yushi','tongzheng','scout-1'],'a custom member joins the draft with its stored fields');
+assert.equal(ce.state.draft['scout-1'].reasoningEffort,'high','the stored effort survives adopt');
+assert.equal(ce.state.draft['scout-1'].avatar,'data:image/png;base64,AAAA','the custom avatar survives adopt (entry.avatar, not a top-level field)');
+// Contract limits: bad effort, empty custom name, duplicate name, over-limit.
+ce.update('scout-1',{reasoningEffort:'bad effort!'});
+assert.equal(await ce.save(),false,'an effort outside the contract rejects Save');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').reasoningEffort,'high','a rejected Save leaves the stored effort untouched');
+ce.update('scout-1',{reasoningEffort:'high',name:''});
+assert.equal(await ce.save(),false,'a custom member with no display name cannot be saved');
+ce.update('scout-1',{name:'斥候'});
+ce.update('works',{name:'斥候'});
+assert.equal(await ce.save(),false,'a display name shared by two members cannot be saved');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='works').name,'','the rejected Save leaves the colliding built-in untouched');
+ce.update('works',{name:''});
+assert.equal(await ce.save(),true,'clearing the collision makes the Save valid again');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').name,'斥候','the custom name saved once the collision was cleared');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').reasoningEffort,'high','the effort round-trips through membersPayload');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').avatar,'data:image/png;base64,AAAA','the custom avatar round-trips in entry.avatar');
+assert.equal(customForm.getSnapshot().value.members.some(x=>x.key==='scout-1'&&Object.hasOwn(x,'avatarLead')),false,'a custom member never writes a built-in avatar field');
+// add/remove: a fresh key, a limit, and a built-in that refuses removal.
+assert.equal(ce.add('scout-2'),true,'add() creates a fresh custom key');
+assert.equal(ce.state.draft['scout-2'].mode,'custom','a new custom member defaults to mode custom');
+assert.equal(ce.add('scout-1'),false,'add() refuses a key that already exists');
+assert.equal(ce.add('Lead'),false,'add() refuses a key outside the contract shape');
+assert.equal(ce.remove('lead'),false,'remove() refuses a built-in member');
+assert.equal(ce.remove('scout-2'),true,'remove() drops a custom member');
+assert.equal(Object.hasOwn(ce.state.draft,'scout-2'),false,'the removed key leaves the draft');
+cclose();
+console.log('PASS member v1: custom key/avatar/effort round trip, contract limits on Save, add/remove boundaries');

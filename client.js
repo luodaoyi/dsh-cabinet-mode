@@ -2704,10 +2704,16 @@ window.__ModuleLoader__.load({
 		// tongzheng has no portrait of its own. Settings and the panel both use the
 		// existing neutral image, and the settings form stores no seventh avatar field.
 		const MEMBER_EDITOR_KEYS = AVATAR_KEYS.filter((key) => key !== 'tongzheng');
-		let memberConfig = { names: new Map(), prompts: new Map(), modes: new Map(), models: new Map(), avatars: new Map(), associationMode: false };
+		/** Member v1 contract limits (mirror of index.js host-side clamps). */
+		const MEMBER_LIMIT = 20;
+		const MEMBER_CUSTOM_KEY_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+		const MEMBER_EFFORT_PATTERN = /^[A-Za-z0-9_.:-]{1,40}$/;
+		let memberConfig = { names: new Map(), prompts: new Map(), modes: new Map(), models: new Map(), avatars: new Map(), efforts: new Map(), customKeys: [], associationMode: false };
 		let memberWriter = null;
 		/** Host remote handle for the model catalog; null degrades the picker to text. */
 		let memberRemote = null;
+		/** 0.3.0-rc.2 `remote.models` namespace handle (catalog lives here now). */
+		let memberModelsRemote = null;
 		/**
 		 * Optional uiWorkspace opener, captured by ctx.inject() inside apply()
 		 * (same pattern as memberRemote/memberWriter). It stays null on a
@@ -2796,8 +2802,8 @@ window.__ModuleLoader__.load({
 		// A member whose session offers no event channel at all still owns a row:
 		// the sentinel is translated at render time, where `t` is available.
 		const GROUP_UNAVAILABLE = 'cabinet-groupchat:unavailable';
-		// Panel view tabs, in display order. The five settings tabs
-		// (SETTINGS_TABS) live in the settings section and are untouched.
+		// Panel view tabs, in display order. The settings page no longer has
+		// tabs: it renders one member list plus a per-member modal.
 		// The right-hand pane keeps the roster only: 群聊 lives in the standalone
 		// 内阁 page (`activeTab: 'groupchat'` pins it there), so the two surfaces no
 		// longer show the same conversation side by side.
@@ -3038,6 +3044,15 @@ window.__ModuleLoader__.load({
 			if (!/^[^/\s\x00-\x1f\x7f]+\/[^\x00-\x1f\x7f]+$/.test(trimmed)) return '';
 			return trimmed;
 		}
+		/** One member key is valid when it is a built-in or a well-formed custom id. */
+		function isValidMemberKey(key) {
+			return typeof key === 'string' && (AVATAR_KEYS.includes(key) || MEMBER_CUSTOM_KEY_PATTERN.test(key));
+		}
+		/** Coerce a stored effort token to the contract shape or ''. */
+		function clampMemberEffort(value) {
+			if (value === '' || value === null || value === undefined) return '';
+			return typeof value === 'string' && MEMBER_EFFORT_PATTERN.test(value) ? value : '';
+		}
 		/**
 		 * Flatten one runtime model catalog (the official session.modelCatalog
 		 * response value) into [{value,label}] picker options. Nothing here is
@@ -3111,18 +3126,23 @@ window.__ModuleLoader__.load({
 			const modes = new Map();
 			const models = new Map();
 			const avatars = new Map();
+			const efforts = new Map();
 			const associationMode = raw !== null && typeof raw === 'object' && raw.associationMode === true;
 			const members = raw !== null && typeof raw === 'object' && Array.isArray(raw.members) ? raw.members : [];
+			const customKeys = [];
 			for (const entry of members) {
 				if (entry === null || typeof entry !== 'object') continue;
-				const key = typeof entry.key === 'string' && AVATAR_KEYS.includes(entry.key) ? entry.key : '';
+				const key = typeof entry.key === 'string' && isValidMemberKey(entry.key) ? entry.key : '';
 				if (key === '') continue;
+				if (!AVATAR_KEYS.includes(key) && customKeys.includes(key)) continue;
 				const name = clampMemberText(entry.name, MEMBER_NAME_LIMIT);
 				const prompt = clampMemberText(entry.prompt, MEMBER_PROMPT_LIMIT);
 				names.set(key, name);
 				prompts.set(key, prompt);
 				modes.set(key, entry.mode === 'off' || entry.mode === 'custom' ? entry.mode : '');
 				models.set(key, clampMemberModel(entry.model));
+				efforts.set(key, clampMemberEffort(entry.reasoningEffort));
+				if (!AVATAR_KEYS.includes(key)) customKeys.push(key);
 			}
 			for (const key of AVATAR_KEYS) {
 				const value = raw !== null && typeof raw === 'object' ? raw[MEMBER_AVATAR_FIELDS[key]] : undefined;
@@ -3130,7 +3150,14 @@ window.__ModuleLoader__.load({
 				const url = value.trim();
 				if (url.length <= 48 * 1024 && /^data:image\/(?:png|jpeg|webp);base64,(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(url) && url.length > url.indexOf(',') + 1) avatars.set(key, url);
 			}
-			return { names, prompts, modes, models, avatars, associationMode };
+			// Custom members keep their portrait inline: the settings namespace has
+			// no avatarLead-style field for them, so entry.avatar is the only home.
+			for (const key of customKeys) {
+				const entry = members.find((item) => item !== null && typeof item === 'object' && item.key === key);
+				const value = entry !== undefined && typeof entry.avatar === 'string' ? entry.avatar.trim() : '';
+				if (value.length <= 48 * 1024 && /^data:image\/(?:png|jpeg|webp);base64,(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value) && value.length > value.indexOf(',') + 1) avatars.set(key, value);
+			}
+			return { names, prompts, modes, models, avatars, efforts, customKeys, associationMode };
 		}
 		/** Live switch text. The same two sentences are used by the panel banner. */
 		function associationLine(enabled) {
@@ -3198,14 +3225,21 @@ window.__ModuleLoader__.load({
 			} catch (ignored) { /* roster may be closed; the next scan re-applies */ }
 		}
 
-		/** Build the members array the settings schema expects. */
+		/** Build the members array the settings schema expects (v1: effort + custom avatar). */
 		function membersPayload(draft) {
-			return AVATAR_KEYS.map((key) => ({ key, name: draft[key].name, prompt: draft[key].prompt, mode: draft[key].mode, model: clampMemberModel(draft[key].model) }));
+			return Object.keys(draft).map((key) => {
+				const entry = draft[key];
+				const payload = { key, name: entry.name, prompt: entry.prompt, mode: entry.mode, model: clampMemberModel(entry.model) };
+				const effort = clampMemberEffort(entry.reasoningEffort);
+				if (effort !== '') payload.reasoningEffort = effort;
+				if (!AVATAR_KEYS.includes(key)) payload.avatar = entry.avatar || '';
+				return payload;
+			});
 		}
 		/** Default draft: runtime names, built-in avatars, Lead 御下术 on. */
 		function emptyMemberDraft() {
 			const draft = {};
-			for (const key of AVATAR_KEYS) draft[key] = { name: '', prompt: '', mode: '', model: '' };
+			for (const key of AVATAR_KEYS) draft[key] = { name: '', prompt: '', mode: '', model: '', reasoningEffort: '', avatar: '' };
 			return draft;
 		}
 		/** Draft from the mirrored snapshot (what the form starts with). */
@@ -3216,7 +3250,9 @@ window.__ModuleLoader__.load({
 					name: memberConfig.names.get(key) || '',
 					prompt: memberConfig.prompts.get(key) || '',
 					mode: memberConfig.modes.get(key) || '',
-					model: memberConfig.models.get(key) || ''
+					model: memberConfig.models.get(key) || '',
+					reasoningEffort: memberConfig.efforts.get(key) || '',
+					avatar: ''
 				};
 			}
 			return draft;
@@ -6714,7 +6750,6 @@ return {
 		// the Host serves this namespace. Writes go through the shared config
 		// form: `members` carries the small text fields and each avatar is its own
 		// field. Explicit Save writes a bounded atomic settings transaction.
-		const MEMBER_SECTION_FIELDS = AVATAR_KEYS;
 
 		function memberAvatarOf(key, overrides) {
 			if (key === 'tongzheng') return AVATARS.neutral;
@@ -6731,8 +6766,12 @@ return {
     const config = normalizeMemberConfig(s?.value);
     state.draft = emptyMemberDraft(); state.avatars = {}; state.errors = {};
     for (const key of AVATAR_KEYS) {
-      state.draft[key] = { name: config.names.get(key) || '', prompt: config.prompts.get(key) || '', mode: config.modes.get(key) || '', model: config.models.get(key) || '' };
+      state.draft[key] = { name: config.names.get(key) || '', prompt: config.prompts.get(key) || '', mode: config.modes.get(key) || '', model: config.models.get(key) || '', reasoningEffort: config.efforts.get(key) || '', avatar: '' };
       state.avatars[key] = key === 'tongzheng' ? '' : (config.avatars.get(key) || '');
+    }
+    for (const key of config.customKeys) {
+      state.draft[key] = { name: config.names.get(key) || '', prompt: config.prompts.get(key) || '', mode: config.modes.get(key) || 'custom', model: config.models.get(key) || '', reasoningEffort: config.efforts.get(key) || '', avatar: config.avatars.get(key) || '' };
+      state.avatars[key] = config.avatars.get(key) || '';
     }
     state.associationMode = config.associationMode === true;
     state.revision = s?.revision; state.ready = ready(s); state.dirty = false; state.conflict = false;
@@ -6751,9 +6790,34 @@ return {
   return {
     state,
     connect() { active = true; sync(); unsubscribe = form?.subscribe(sync); return () => { active = false; epoch++; unsubscribe?.(); }; },
-    update(key, patch) { if (!editable()) return; state.draft = { ...state.draft, [key]: { ...state.draft[key], ...patch } }; changed(); },
+    update(key, patch) { if (!editable() || !(key in state.draft)) return; state.draft = { ...state.draft, [key]: { ...state.draft[key], ...patch } }; changed(); },
+    /** Add a fresh custom member row (contract key shape enforced by the caller). */
+    add(key) {
+      if (!editable() || typeof key !== 'string' || key === '' || !MEMBER_CUSTOM_KEY_PATTERN.test(key)) return false;
+      if (key in state.draft || AVATAR_KEYS.includes(key)) return false;
+      const keys = Object.keys(state.draft);
+      if (keys.length >= MEMBER_LIMIT) return false;
+      if (keys.some((other) => other !== key && (state.draft[other].name || '').trim().toLowerCase() === '')) { /* names are checked at save */ }
+      state.draft = { ...state.draft, [key]: { name: '', prompt: '', mode: 'custom', model: '', reasoningEffort: '', avatar: '' } };
+      state.avatars = { ...state.avatars, [key]: '' };
+      changed();
+      return true;
+    },
+    /** Remove a custom member (built-ins and the last row are never removable here). */
+    remove(key) {
+      if (!editable() || AVATAR_KEYS.includes(key) || !(key in state.draft)) return false;
+      const next = { ...state.draft };
+      delete next[key];
+      const avatars = { ...state.avatars };
+      delete avatars[key];
+      const errors = { ...state.errors };
+      delete errors[key];
+      state.draft = next; state.avatars = avatars; state.errors = errors;
+      changed();
+      return true;
+    },
     association(enabled) { if (!editable()) return; state.associationMode = enabled === true; changed(); },
-    avatar(key, url) { if (!editable()) return; uploads[key] = (uploads[key] || 0) + 1; state.avatars = { ...state.avatars, [key]: url }; changed(); },
+    avatar(key, url) { if (!editable() || !(key in state.draft)) return; uploads[key] = (uploads[key] || 0) + 1; state.avatars = { ...state.avatars, [key]: url }; state.draft = { ...state.draft, [key]: { ...state.draft[key], avatar: url } }; changed(); },
     async upload(key, file) {
       if (!editable() || !file) return;
       const generation = epoch, token = uploads[key] = (uploads[key] || 0) + 1;
@@ -6765,17 +6829,38 @@ return {
     reset(key) {
       if (!editable()) return;
       epoch++; uploads = {};
-      const keys = key ? [key] : AVATAR_KEYS;
+      const keys = key ? [key] : Object.keys(state.draft);
       if (!key || key === 'tongzheng') state.associationMode = false;
-      for (const k of keys) { state.draft[k] = { name: '', prompt: '', mode: '', model: '' }; state.avatars[k] = ''; }
+      for (const k of keys) {
+        if (AVATAR_KEYS.includes(k)) state.draft[k] = { name: '', prompt: '', mode: '', model: '', reasoningEffort: '', avatar: '' };
+        else delete state.draft[k];
+        state.avatars[k] = '';
+      }
       state.draft = { ...state.draft }; state.avatars = { ...state.avatars }; state.errors = {}; changed();
     },
     cancel() { if (!active || state.busy) return; adopt(form?.getSnapshot()); state.status = ''; emit(); },
     async save() {
       if (!editable() || !state.dirty) return false;
-      for (const key of AVATAR_KEYS) {
-        if (state.draft[key].model && clampMemberModel(state.draft[key].model) !== state.draft[key].model) {
+      const keys = Object.keys(state.draft);
+      if (keys.length > MEMBER_LIMIT) { state.status = 'member.error.limit'; emit(); return false; }
+      const seenNames = new Set();
+      for (const key of keys) {
+        const entry = state.draft[key];
+        if (entry.model && clampMemberModel(entry.model) !== entry.model) {
           state.errors[key] = 'member.error.model'; emit(); return false;
+        }
+        if (entry.reasoningEffort && clampMemberEffort(entry.reasoningEffort) !== entry.reasoningEffort) {
+          state.errors[key] = 'member.error.effort'; emit(); return false;
+        }
+        const name = (entry.name || '').trim();
+        if (!AVATAR_KEYS.includes(key)) {
+          if (name === '') { state.errors[key] = 'member.error.name'; emit(); return false; }
+          if (!MEMBER_CUSTOM_KEY_PATTERN.test(key)) { state.errors[key] = 'member.error.key'; emit(); return false; }
+        }
+        if (name !== '') {
+          const norm = name.toLowerCase();
+          if (seenNames.has(norm)) { state.errors[key] = 'member.error.nameDuplicate'; emit(); return false; }
+          seenNames.add(norm);
         }
       }
       const current = form.getSnapshot();
@@ -6823,8 +6908,6 @@ return {
 			let timer;
 			return Promise.race([operation, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Plugin operation timed out; outcome may still be pending. Check the native plugin manager before retrying.')), ms); })]).finally(() => clearTimeout(timer));
 		}
-		/** The five settings tabs, in display order. */
-		const SETTINGS_TABS = ['members', 'avatars', 'models', 'prompts', 'plugin'];
 		/** Derive the card's installed state from a listBundles() reply. */
 		function memoryPluginInstalledOf(bundles) {
 			if (!Array.isArray(bundles)) return null;
@@ -7466,6 +7549,17 @@ return {
 				const id = member !== undefined && typeof member.id === 'string' ? member.id : '';
 				return id === '' ? { next: '', last: '' } : modelSelectionOf(projections, id);
 			};
+			// Context window for the settings modal, read from the same member
+			// session's projection (contextPressure.contextWindow). No member
+			// session / no projection = undefined, which the modal prints as
+			// 「未知」 — never a made-up number.
+			const projectionOf = (key) => {
+				const member = memberFor(key);
+				const id = member !== undefined && typeof member.id === 'string' ? member.id : '';
+				if (id === '') return undefined;
+				const values = projections[id] && typeof projections[id] === 'object' ? projections[id].values : undefined;
+				return values !== undefined && values !== null && typeof values === 'object' ? values : undefined;
+			};
 			const picker = h('div', {
 				key: 'picker',
 				'data-cabinet-page-picker': '1',
@@ -7676,7 +7770,7 @@ return {
 							style: { font: 'inherit', fontSize: 11, padding: '2px 8px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.4))', background: 'transparent', color: INK2, cursor: 'pointer' }
 						}, tt('conversation.settings.close'))
 					]),
-					h(CabinetMemberSettings, { key: 'settings', t: tt, selectionOf })
+					h(CabinetMemberSettings, { key: 'settings', t: tt, selectionOf, projectionOf })
 				])
 			];
 			// key 带会话 id：切换会话时重建面板，不复用上一个会话的成员视图。
@@ -7756,18 +7850,30 @@ return {
 		function CabinetMemberSettings(props) {
 			const t = typeof props?.t === 'function' ? props.t : memberT;
             const [, redraw] = React.useState(0);
-            // Active settings tab: session-local state (approved plan A). It is a
-            // navigation preference, not user data; the only persisted settings
-            // value is the plugin card's local-source override.
-            const [activeTab, setActiveTab] = React.useState('members');
+            // Modal state: which member row is being edited ('' = list view only).
+            // The six built-ins and every custom member share one modal; the list
+            // itself is read-only. Session-local, never persisted.
+            const [editingKey, setEditingKey] = React.useState('');
             const editorRef = React.useRef(null);
             if (!editorRef.current) editorRef.current = createMemberEditor(memberWriter, () => redraw(n => n + 1));
             const editor = editorRef.current;
             React.useEffect(() => editor.connect(), [editor]);
-            // Model catalog for the per-member picker: the official
-            // session.modelCatalog remote (host LLM registry). undefined =
-            // still loading, null = unavailable — both degrade to a plain
-            // provider/id text field; the option list is never hard-coded.
+            // Esc closes the modal. The listener lives in an effect so the
+            // document handler is added once per mount and removed on unmount —
+            // no leak, and the modal state itself stays a plain useState.
+            React.useEffect(() => {
+              if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return undefined;
+              const onKey = (event) => { if (event && event.key === 'Escape') setEditingKey(''); };
+              document.addEventListener('keydown', onKey);
+              return () => document.removeEventListener('keydown', onKey);
+            }, []);
+            // Model catalog for the per-member picker. 0.3.0-rc.2 moved the
+            // official remote from `remote.session.modelCatalog()` to
+            // `remote.models.catalog()`; both answer the same {ok, value:{groups,
+            // failures}} shape, so this loader tries the new namespace first and
+            // falls back to the old one. undefined = still loading, null =
+            // unavailable — both degrade to a plain provider/id text field; the
+            // option list is never hard-coded.
             const [modelCatalog, setModelCatalog] = React.useState(undefined);
             const [catalogRevision, refreshCatalog] = React.useState(0);
             React.useEffect(() => {
@@ -7775,8 +7881,14 @@ return {
               setModelCatalog(undefined);
               (async () => {
                 try {
-                  if (!memberRemote || typeof memberRemote.session?.modelCatalog !== 'function') throw new Error('modelCatalog remote unavailable');
-                  const response = await memberRemote.session.modelCatalog();
+                  let response = null;
+                  if (memberModelsRemote && typeof memberModelsRemote.catalog === 'function') {
+                    response = await memberModelsRemote.catalog();
+                  } else if (memberRemote && typeof memberRemote.session?.modelCatalog === 'function') {
+                    response = await memberRemote.session.modelCatalog();
+                  } else {
+                    throw new Error('model catalog remote unavailable');
+                  }
                   if (alive) setModelCatalog(response?.ok && Array.isArray(response.value?.groups) ? response.value : null);
                 } catch { if (alive) setModelCatalog(null); }
               })();
@@ -7797,154 +7909,215 @@ return {
 			};
 			const inputStyle = { width: '100%', boxSizing: 'border-box', fontSize: 13, color: INK, background: 'transparent', border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.4))', borderRadius: 6, padding: '6px 8px' };
 
-			const cards = MEMBER_SECTION_FIELDS.map((key) => {
+						// Modal body: one member at a time. Built-ins keep their factory prompt
+			// default; a custom member may run with an empty prompt (mode 'custom').
+			// The context window is projection-only and read-only — no settings
+			// field writes it.
+			const modalBody = (function () {
+				if (editingKey === '') return null;
+				const key = editingKey;
+				const entry = draft[key] || { name: '', prompt: '', mode: '', model: '', reasoningEffort: '', avatar: '' };
+				const isCustom = !AVATAR_KEYS.includes(key);
 				const preview = memberAvatarOf(key, avatars);
-				return h('div', { key, style: { border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.28))', borderRadius: 8, padding: '10px 12px', marginBottom: 10 } }, [
-					h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } }, [
-						h('img', { key: 'a', src: preview, onError: event => fallbackAvatar(event.currentTarget, key), alt: '', width: 32, height: 32, style: { width: 32, height: 32, borderRadius: '50%', objectFit: 'cover', flex: 'none' } }),
-						h('strong', { key: 'n', style: { fontSize: 13, color: INK } }, t('member.' + key)),
-						h('span', { key: 'h', style: { fontSize: 11, color: INK3 } }, draft[key].name ? draft[key].name : t('member.name.unset')),
+				const selection = typeof props?.selectionOf === 'function' ? (props.selectionOf(key) || { next: '', last: '' }) : { next: '', last: '' };
+				const currentText = selection.next !== '' ? selection.next : (selection.last !== '' ? selection.last : '');
+				// contextWindow comes from the member session's projection
+				// (contextPressure.contextWindow). Absent projection or absent
+				// window = 「未知」, never invented.
+				const projectionWindow = (function () {
+					try {
+						const fn = props?.projectionOf;
+						if (typeof fn !== 'function') return undefined;
+						const values = fn(key);
+						const window = values && values.contextPressure && typeof values.contextPressure.contextWindow === 'number'
+							&& Number.isFinite(values.contextPressure.contextWindow) && values.contextPressure.contextWindow > 0
+							? values.contextPressure.contextWindow : undefined;
+						return window;
+					} catch { return undefined; }
+				}());
+				const notice = modelCatalogNotice(modelCatalog, t);
+				const manual = modelCatalog !== undefined && modelOptions.length === 0;
+				// The reasoning effort list is per selected model: a model whose
+				// reasoning block carries `efforts` offers them; otherwise only the
+				// off/default row exists.
+				const effortEntries = (function () {
+					const value = entry.model || '';
+					if (value === '' || modelCatalog === null || modelCatalog === undefined) return [];
+					const parts = value.split('/');
+					const provider = parts[0];
+					const modelId = parts.slice(1).join('/');
+					const groups = Array.isArray(modelCatalog.groups) ? modelCatalog.groups : [];
+					const group = groups.find((item) => item !== null && typeof item === 'object' && item.id === provider);
+					const models = group && Array.isArray(group.models) ? group.models : [];
+					const model = models.find((item) => item !== null && typeof item === 'object' && item.id === modelId);
+					const reasoning = model && model.reasoning !== null && typeof model.reasoning === 'object' ? model.reasoning : undefined;
+					const efforts = reasoning && Array.isArray(reasoning.efforts) ? reasoning.efforts : [];
+					return efforts.filter((item) => item !== null && typeof item === 'object' && typeof item.id === 'string' && item.id !== '');
+				}());
+				return h('div', {
+					key: 'modal',
+					role: 'dialog',
+					'aria-modal': 'true',
+					'data-cabinet-member-modal': key,
+					style: { position: 'fixed', inset: 0, zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,.35)' },
+					onClick: (event) => { if (event && event.target === event.currentTarget) setEditingKey(''); }
+				}, h('div', {
+					key: 'box',
+					style: { width: 'min(560px, 92vw)', maxHeight: '86vh', overflow: 'auto', background: 'var(--dsw-alias-bg-layer-1, light-dark(#ffffff, #26292d))', color: INK, border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.4))', borderRadius: 10, padding: '14px 16px', boxSizing: 'border-box' }
+				}, [
+					h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 } }, [
+						h('img', { key: 'a', src: preview, onError: (event) => fallbackAvatar(event.currentTarget, key), alt: '', width: 32, height: 32, style: { width: 32, height: 32, borderRadius: '50%', objectFit: 'cover', flex: 'none' } }),
+						h('strong', { key: 'n', style: { fontSize: 14 } }, isCustom ? (entry.name || key) : t('member.' + key)),
 						h('span', { key: 'gap', style: { flex: 1 } }),
-						h('button', {
-							key: 'reset',
-							type: 'button',
-							style: { fontSize: 11, cursor: 'pointer' },
-							onClick: () => resetMember(key)
-						}, t('member.reset'))
+						h('button', { key: 'close', type: 'button', 'data-cabinet-member-modal-close': '1', style: { fontSize: 11, cursor: 'pointer' }, onClick: () => setEditingKey('') }, t('member.cancel'))
 					]),
-					activeTab === 'avatars' && key === 'tongzheng' ? h('div', { key: 'neutral', style: { fontSize: 11, color: INK3, marginBottom: 6 } }, t('member.avatar.neutral')) : null,
-					activeTab === 'avatars' && key !== 'tongzheng' ? h('div', { key: 'builtin', style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 } }, [
-						h('span', { key: 'l', style: { fontSize: 11, color: INK3 } }, t('member.builtin')),
-						...(function () {
-							const out = [];
-							for (const other of MEMBER_EDITOR_KEYS) {
-								out.push(h('button', {
-									key: 'b-' + other,
-									type: 'button',
-									title: t('member.' + other),
-									style: { padding: 0, border: preview === AVATARS[other] ? '2px solid #4f8cff' : '1px solid transparent', borderRadius: '50%', background: 'transparent', cursor: 'pointer', lineHeight: 0 },
-									// Clicking a built-in portrait selects it for this member;
-									// clicking the selected one again clears the override.
-									onClick: () => writeAvatar(key, avatars[key] === AVATARS[other] ? '' : AVATARS[other])
-								}, h('img', { src: AVATARS[other], alt: '', width: 22, height: 22, style: { width: 22, height: 22, borderRadius: '50%', objectFit: 'cover' } })));
-							}
-							return out;
-						})(),
-						h('label', { key: 'up', style: { fontSize: 11, cursor: 'pointer', color: '#4f8cff' } }, [
+					errors[key] ? h('div', { key: 'e', role: 'alert', style: { fontSize: 11, color: '#f25a5a', marginBottom: 6 } }, t(errors[key]) || errors[key]) : null,
+					h('fieldset', { key: 'fields', disabled: !ready || busy, style: { border: 0, padding: 0, margin: 0 } }, [
+						isCustom ? h('div', { key: 'kf', style: { marginBottom: 8 } }, [
+							h('label', { key: 'kl', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.custom.key')),
+							h('input', { key: 'ki', type: 'text', value: key, disabled: true, style: inputStyle })
+						]) : null,
+						h('div', { key: 'nf', style: { marginBottom: 8 } }, [
+							h('label', { key: 'nl', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.name')),
 							h('input', {
-								key: 'i',
-								type: 'file',
-								accept: 'image/png,image/jpeg,image/webp',
-								style: { display: 'none' },
-								onChange: (event) => { const file = event?.target?.files?.[0]; pickFile(key, file); if (event?.target) event.target.value = ''; }
-							}),
-							t('member.upload')
+								key: 'ni', type: 'text', value: entry.name, maxLength: MEMBER_NAME_LIMIT,
+								placeholder: t('member.name.placeholder'), style: inputStyle,
+								onChange: (event) => update(key, { name: event && event.target ? event.target.value : '' })
+							})
 						]),
-						avatars[key] ? h('button', { key: 'clear', type: 'button', style: { fontSize: 11, cursor: 'pointer' }, onClick: () => writeAvatar(key, '') }, t('member.avatar.clear')) : null
-					]) : null,
-					errors[key] ? h('div', { key: 'e', style: { fontSize: 11, color: '#f25a5a', marginBottom: 4 } }, errors[key] === 'member.error.model' ? t(errors[key]) : errors[key]) : null,
-					activeTab === 'members' ? [
-						h('label', { key: 'name', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.name')),
-						h('input', {
-							key: 'ni',
-							type: 'text',
-							value: draft[key].name,
-							maxLength: MEMBER_NAME_LIMIT,
-							placeholder: t('member.name.placeholder'),
-							style: inputStyle,
-							onChange: (event) => update(key, { name: event?.target?.value ?? '' })
-						})
-					] : null,
-					activeTab === 'models' ? (function () {
-						const notice = modelCatalogNotice(modelCatalog, t);
-						const current = typeof props?.selectionOf === 'function' ? (props.selectionOf(key) || { next: '', last: '' }) : { next: '', last: '' };
-						const currentText = current.next !== '' ? current.next : (current.last !== '' ? current.last : t('member.model.currentUnknown'));
-						const value = draft[key].model || '';
-						// The empty-catalog case keeps the manual provider/id field
-						// (honest text entry, never a fake selectable default) and
-						// reports the state on the `mh` hint row; loading/error/partial
-						// states use the notice row instead.
-						const manual = modelCatalog !== undefined && modelOptions.length === 0;
-						return [
-							h('label', { key: 'ml', style: { display: 'block', fontSize: 11, color: INK2, margin: '8px 0 2px' } }, t('member.model')),
+						h('div', { key: 'af', style: { marginBottom: 8 } }, [
+							h('label', { key: 'al', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.avatar')),
+							key === 'tongzheng' ? h('div', { key: 'neutral', style: { fontSize: 11, color: INK3 } }, t('member.avatar.neutral')) : h('div', { key: 'builtin', style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } }, [
+								...(function () {
+									const out = [];
+									for (const other of MEMBER_EDITOR_KEYS) {
+										out.push(h('button', {
+											key: 'b-' + other, type: 'button', title: t('member.' + other),
+											style: { padding: 0, border: avatars[key] === AVATARS[other] ? '2px solid #4f8cff' : '1px solid transparent', borderRadius: '50%', background: 'transparent', cursor: 'pointer', lineHeight: 0 },
+											onClick: () => writeAvatar(key, avatars[key] === AVATARS[other] ? '' : AVATARS[other])
+										}, h('img', { src: AVATARS[other], alt: '', width: 22, height: 22, style: { width: 22, height: 22, borderRadius: '50%', objectFit: 'cover' } })));
+									}
+									return out;
+								})(),
+								h('label', { key: 'up', style: { fontSize: 11, cursor: 'pointer', color: '#4f8cff' } }, [
+									h('input', {
+										key: 'i', type: 'file', accept: 'image/png,image/jpeg,image/webp', style: { display: 'none' },
+										onChange: (event) => { const file = event && event.target && event.target.files ? event.target.files[0] : undefined; pickFile(key, file); if (event && event.target) event.target.value = ''; }
+									}),
+									t('member.upload')
+								]),
+								avatars[key] ? h('button', { key: 'clear', type: 'button', style: { fontSize: 11, cursor: 'pointer' }, onClick: () => writeAvatar(key, '') }, t('member.avatar.clear')) : null
+							])
+						]),
+						h('div', { key: 'mf', style: { marginBottom: 8 } }, [
+							h('label', { key: 'ml', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.model')),
 							notice !== null && !manual ? h('div', {
-								key: 'notice',
-								role: notice.kind === 'error' || notice.kind === 'failures' ? 'alert' : 'status',
+								key: 'notice', role: notice.kind === 'error' || notice.kind === 'failures' ? 'alert' : 'status',
 								'data-cabinet-model-notice': notice.kind,
 								style: { fontSize: 11, color: INK2, margin: '4px 0', lineHeight: 1.5 }
 							}, notice.text) : null,
-							// Real groups only: an empty catalog never degrades to a
-							// selectable fake 「使用 DSH 默认模型」 row.
 							modelOptions.length > 0 ? (function () {
 								const opts = [h('option', { key: '', value: '', style: CABINET_OPTION_STYLE }, t(key === 'lead' ? 'member.model.defaultLead' : 'member.model.default'))];
-								if (value !== '' && !modelOptions.some((option) => option.value === value)) opts.push(h('option', { key: 'current', value, style: CABINET_OPTION_STYLE }, value));
+								if (entry.model !== '' && !modelOptions.some((option) => option.value === entry.model)) opts.push(h('option', { key: 'current', value: entry.model, style: CABINET_OPTION_STYLE }, entry.model));
 								for (const option of modelOptions) opts.push(h('option', { key: option.value, value: option.value, style: CABINET_OPTION_STYLE }, option.label));
 								return h('select', {
-									key: 'mi',
-									'data-cabinet-model-select': key,
-									value,
+									key: 'mi', 'data-cabinet-model-select': key, value: entry.model,
 									style: { ...CABINET_SELECT_STYLE, width: '100%', fontSize: 13, padding: '6px 8px', borderRadius: 6 },
-									onChange: (event) => update(key, { model: event?.target?.value ?? '' })
+									onChange: (event) => {
+										const value = event && event.target ? event.target.value : '';
+										// Switching model invalidates an effort picked for the
+										// previous one: the host clamps unknown efforts to the
+										// model default anyway, but the UI must not show a stale
+										// token as if it were selected.
+										update(key, { model: value, reasoningEffort: '' });
+									}
 								}, opts);
 							}()) : h('input', {
-								key: 'mi',
-								type: 'text',
-								disabled: modelCatalog === undefined,
-								value: draft[key].model,
-								maxLength: 200,
-								placeholder: 'provider/id',
-								style: inputStyle,
-								onChange: (event) => update(key, { model: event?.target?.value ?? '' })
+								key: 'mi', type: 'text', disabled: modelCatalog === undefined, value: entry.model, maxLength: 200,
+								placeholder: 'provider/id', style: inputStyle,
+								onChange: (event) => update(key, { model: event && event.target ? event.target.value : '' })
 							}),
 							manual ? h('div', {
-								key: 'mh',
-								role: 'status',
+								key: 'mh', role: 'status',
 								'data-cabinet-model-notice': notice !== null ? notice.kind : 'empty',
 								style: { fontSize: 11, color: INK3, marginTop: 4, lineHeight: 1.5 }
 							}, notice !== null ? notice.text : t('member.model.noProvider')) : null,
-							h('div', {
-								key: 'current',
-								'data-cabinet-model-current': key,
-								style: { fontSize: 11, color: INK3, marginTop: 4 }
-							}, t('member.model.current') + ' ' + currentText),
-							// This picker is wired to a real consumer: the host half of this
-							// plugin (`attachMemberModel`, index.js:310-545) reads the saved
-							// member model and calls `agent.model.select` (:486), so the
-							// choice applies to that member's later turns. Its failure mode is
-							// fail-closed — a host without the plugin-record API makes the
-							// override throw at assemble time (:457 → :495-496 → :511) — and
-							// the note below says so instead of promising a silent no-op.
-							h('div', {
-								key: 'effect',
-								'data-cabinet-model-active': '1',
-								style: { fontSize: 11, color: INK3, marginTop: 2, lineHeight: 1.5 }
-							}, t('member.model.effectActive')),
-							h('div', {
-								key: 'risk',
-								role: 'note',
-								'data-cabinet-model-risk': 'fail-closed',
-								style: { fontSize: 11, color: INK3, marginTop: 2, lineHeight: 1.5 }
-							}, t('member.model.failClosed')),
+							h('div', { key: 'current', 'data-cabinet-model-current': key, style: { fontSize: 11, color: INK3, marginTop: 4 } },
+								currentText !== '' ? t('member.model.current') + ' ' + currentText : t('member.model.unset')),
+							h('div', { key: 'effect', 'data-cabinet-model-active': '1', style: { fontSize: 11, color: INK3, marginTop: 2, lineHeight: 1.5 } }, t('member.model.effectActive')),
+							h('div', { key: 'risk', role: 'note', 'data-cabinet-model-risk': 'fail-closed', style: { fontSize: 11, color: INK3, marginTop: 2, lineHeight: 1.5 } }, t('member.model.failClosed')),
 							h('div', { key: 'mhint', style: { fontSize: 11, color: INK3, marginTop: 4 } }, t('member.model.hint'))
-						];
-					}()) : null,
-					activeTab === 'prompts' ? [
-						h('label', { key: 'prompt', style: { display: 'block', fontSize: 11, color: INK2, margin: '8px 0 2px' } }, t('member.prompt')),
-						h('textarea', {
-							key: 'pi',
-							value: promptOf(key),
-							maxLength: MEMBER_PROMPT_LIMIT,
-							rows: key === 'lead' ? 8 : 3,
-							placeholder: t('member.prompt.placeholder'),
-							style: { ...inputStyle, resize: 'vertical', fontFamily: 'inherit' },
-							onChange: (event) => {
-								const value = event?.target?.value ?? '';
-								const mode = value.trim() === '' ? 'off' : 'custom';
-								update(key, { prompt: value, mode }, false);
-							}
-						}),
-						key === 'lead' ? h('div', { key: 'hint', style: { fontSize: 11, color: INK3, marginTop: 4 } }, t('member.lead.hint')) : null
-					] : null
+						]),
+						h('div', { key: 'ef', style: { marginBottom: 8 } }, [
+							h('label', { key: 'el', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.effort')),
+							effortEntries.length > 0 ? h('select', {
+								key: 'ei', 'data-cabinet-effort-select': key, value: entry.reasoningEffort,
+								style: { ...CABINET_SELECT_STYLE, width: '100%', fontSize: 13, padding: '6px 8px', borderRadius: 6 },
+								onChange: (event) => update(key, { reasoningEffort: event && event.target ? event.target.value : '' })
+							}, [
+								h('option', { key: '', value: '', style: CABINET_OPTION_STYLE }, t('member.effort.default')),
+								...effortEntries.map((item) => h('option', { key: item.id, value: item.id, style: CABINET_OPTION_STYLE }, typeof item.name === 'string' && item.name !== '' ? item.name : item.id))
+							]) : h('div', { key: 'eh', 'data-cabinet-effort-hint': '1', style: { fontSize: 11, color: INK3 } }, t('member.effort.none'))
+						]),
+						h('div', { key: 'cf', style: { marginBottom: 8 } }, [
+							h('label', { key: 'cl', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.context')),
+							h('div', { key: 'cv', 'data-cabinet-context-window': key, style: { fontSize: 12, color: INK2 } },
+								projectionWindow !== undefined ? t('member.context.window').replace('{tokens}', formatTokenCount(projectionWindow)) : t('member.context.unknown'))
+						]),
+						h('div', { key: 'pf', style: { marginBottom: 8 } }, [
+							h('label', { key: 'pl', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.prompt')),
+							h('textarea', {
+								key: 'pi', value: promptOf(key), maxLength: MEMBER_PROMPT_LIMIT, rows: key === 'lead' ? 8 : 3,
+								placeholder: t('member.prompt.placeholder'), style: { ...inputStyle, resize: 'vertical', fontFamily: 'inherit' },
+								onChange: (event) => {
+									const value = event && event.target ? event.target.value : '';
+									const mode = value.trim() === '' ? 'off' : 'custom';
+									update(key, { prompt: value, mode });
+								}
+							}),
+							key === 'lead' ? h('div', { key: 'hint', style: { fontSize: 11, color: INK3, marginTop: 4 } }, t('member.lead.hint')) : null
+						])
+					]),
+					h('div', { key: 'actions', style: { display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' } }, [
+						h('button', { key: 'save', type: 'button', 'data-cabinet-member-save': '1', disabled: !ready || busy || !dirty || conflict, onClick: () => editor.save() }, t('member.save')),
+						h('button', { key: 'cancel', type: 'button', disabled: busy, onClick: () => setEditingKey('') }, t('member.cancel')),
+						h('span', { key: 'gap', style: { flex: 1 } }),
+						h('button', { key: 'reset', type: 'button', 'data-cabinet-member-reset': '1', disabled: !ready || busy, onClick: () => resetMember(key) }, t('member.reset'))
+					])
+				]));
+			}());
+
+// List rows: avatar + office name + display name + edit entry. No form
+			// fields here — every editable field lives behind the modal, so the list
+			// stays scannable and one modal serves built-ins and custom members alike.
+			const cards = Object.keys(draft).map((key) => {
+				const preview = memberAvatarOf(key, avatars);
+				const isCustom = !AVATAR_KEYS.includes(key);
+				return h('div', {
+					key,
+					'data-cabinet-member-row': key,
+					style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.28))', borderRadius: 8, marginBottom: 8 }
+				}, [
+					h('img', { key: 'a', src: preview, onError: event => fallbackAvatar(event.currentTarget, key), alt: '', width: 32, height: 32, style: { width: 32, height: 32, borderRadius: '50%', objectFit: 'cover', flex: 'none' } }),
+					h('div', { key: 'body', style: { minWidth: 0, flex: 1 } }, [
+						h('div', { key: 'n', style: { fontSize: 13, color: INK, fontWeight: 600 } }, isCustom ? (draft[key].name || key) : t('member.' + key)),
+						h('div', { key: 's', style: { fontSize: 11, color: INK3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+							draft[key].name ? draft[key].name : t('member.name.unset'))
+					]),
+					isCustom ? h('button', {
+						key: 'del',
+						type: 'button',
+						'data-cabinet-member-del': key,
+						style: { fontSize: 11, cursor: 'pointer', color: '#f25a5a' },
+						onClick: () => { if (editor.remove(key) && editingKey === key) setEditingKey(''); }
+					}, t('member.remove')) : null,
+					h('button', {
+						key: 'edit',
+						type: 'button',
+						'data-cabinet-member-edit': key,
+						style: { fontSize: 11, cursor: 'pointer' },
+						onClick: () => setEditingKey(key)
+					}, t('member.edit'))
 				]);
 			});
 			return h('div', { style: { padding: '4px 2px 20px' } }, [
@@ -7975,30 +8148,39 @@ return {
 				!ready ? h('div', { key: 'unavailable', role: 'status' }, t('member.status.unavailable')) : null,
                 status ? h('div', { key: 'status', style: { fontSize: 11, color: INK2, marginBottom: 8 } }, t(status)) : null,
                 conflict ? h('div', { key: 'conflict', role: 'alert' }, t('member.status.conflict')) : null,
-				// Tab bar: session-local active tab, one button per field group.
-				// The catalog refresh only serves the model picker, so it lives
-				// with the models tab instead of the global chrome.
-				h('div', { key: 'tabs', role: 'tablist', style: { display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' } }, SETTINGS_TABS.map((id) => h('button', {
-					key: id,
-					type: 'button',
-					role: 'tab',
-					'aria-selected': activeTab === id,
-					'data-cabinet-settings-tab': id,
-					'data-cabinet-settings-active': activeTab === id ? '1' : '0',
-					style: { fontSize: 11, cursor: 'pointer', padding: '3px 8px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.4))', background: activeTab === id ? 'rgba(79,140,255,.16)' : 'transparent', color: activeTab === id ? INK : INK2 },
-					onClick: () => setActiveTab(id)
-				}, t('settings.tab.' + id)))),
-				activeTab === 'models' ? h('div', { key: 'catalog-row', style: { marginBottom: 8 } }, [
-					// The per-card notice carries this state (including failures), so the
-					// settings chrome only offers the refresh action.
+				// Catalog refresh: the model picker lives in the per-member modal,
+				// but the refresh action stays on the page so a stale list can be
+				// re-pulled without opening any modal.
+				h('div', { key: 'catalog-row', style: { marginBottom: 8 } }, [
 					h('button', { key: 'catalog', type: 'button', 'data-cabinet-settings-refresh': '1', onClick: () => refreshCatalog(value => value + 1) }, t('member.model.refresh'))
-				]) : null,
-                  activeTab === 'plugin' ? null : h('fieldset', { key: 'fields', disabled: !ready || busy, style: { border: 0, padding: 0, margin: 0 } }, cards),
-				// Memory plugin card: the plugin tab's own content — hidden on every
-				// other tab, so the default view's save/cancel are never preceded by it.
-				activeTab === 'plugin' ? h(MemoryPluginCard, { key: 'memory-plugin', t }) : null,
-                h('button', { key: 'save', type: 'button', disabled: !ready || busy || !dirty || conflict, onClick: () => editor.save() }, t('member.save')),
-                h('button', { key: 'cancel', type: 'button', disabled: busy, onClick: () => editor.cancel() }, t('member.cancel'))
+				]),
+				// Member list: one row per built-in plus every custom member, with an
+				// edit entry per row. The rows themselves never render form fields —
+				// those all live behind the modal, so the list stays scannable.
+				h('fieldset', { key: 'fields', disabled: !ready || busy, style: { border: 0, padding: 0, margin: 0 } }, cards),
+				h('button', {
+					key: 'add',
+					type: 'button',
+					'data-cabinet-member-add': '1',
+					disabled: !ready || busy || Object.keys(draft).length >= MEMBER_LIMIT,
+					onClick: () => {
+						// A fresh key the contract accepts and nothing else holds yet.
+						let candidate = '';
+						for (let i = 1; i <= MEMBER_LIMIT && candidate === ''; i++) {
+							const probe = 'custom' + i;
+							if (!(probe in draft)) candidate = probe;
+						}
+						if (candidate !== '' && editor.add(candidate)) setEditingKey(candidate);
+					},
+					style: { fontSize: 11, cursor: 'pointer', marginTop: 2 }
+				}, t('member.add')),
+				// The memory-plugin card sits at the bottom of the page, after the
+				// member list and the association switch — no tab hides it anymore.
+				h(MemoryPluginCard, { key: 'memory-plugin', t }),
+				// The modal: role=dialog + aria-modal, Esc closes, backdrop click
+				// closes. All form fields (name / avatar / model / effort / context
+				// window / prompt) live here; the page behind it stays the list.
+				modalBody,
 			]);
 		}
 
@@ -8132,11 +8314,10 @@ return {
 			'page.noSession': '还没有可绑定的会话：请先在 DSH 里打开或新建一个会话（有 agentTeam 投影的首辅会话优先）。',
 			'member.model.refresh': '刷新模型目录',
 			'member.model.loading': '正在读取模型目录…',
-			'member.model.remote': '模型目录读取失败：宿主未提供 session.modelCatalog remote。',
+			'member.model.remote': '模型目录读取失败：宿主未提供 models/catalog remote。',
 			'member.model.noProvider': '未检测到已注册的模型 provider（本机无 adapter）：groups 与 failures 均为空，无法列出可选模型。',
 			'member.model.noProviderWithFailure': '未检测到已注册的模型 provider（本机无 adapter）；加载失败：{error}',
 			'member.model.current': '当前模型：',
-			'member.model.currentUnknown': '未知（modelSelection 投影未提供）',
 			'markdown.copy': '复制代码',
 			'markdown.copied': '已复制',
 			'markdown.codeTitle': '代码块',
@@ -8145,11 +8326,6 @@ return {
 			'markdown.footnotes': '脚注',
 			'member.model.effectActive': '保存后对该成员后续回合生效：本插件宿主侧按成员注入模型路由（attachMemberModel → agent.model.select）。',
 			'member.model.failClosed': '已知风险：若宿主缺少 plugin-record 能力，保存的覆盖会 fail-closed——该成员后续回合直接报错，而不是静默不生效。',
-			'settings.tab.members': '成员',
-			'settings.tab.avatars': '头像',
-			'settings.tab.models': '模型',
-			'settings.tab.prompts': '提示词',
-			'settings.tab.plugin': '记忆插件',
 			'settings.plugin.install': '一键安装',
 			'settings.plugin.installing': '安装中…',
 			'settings.plugin.installed': '已安装',
@@ -8175,7 +8351,24 @@ return {
 			'member.error.type': '格式不支持：只接受 PNG / JPEG / WebP',
 			'member.error.size': '文件过大：源文件不超过 2MB',
 			'member.error.decode': '图片读取失败，请换一张',
-			'member.error.tooLarge': '压缩后仍超过 48KB，请换更小的图片'
+			'member.error.tooLarge': '压缩后仍超过 48KB，请换更小的图片',
+			'member.edit': '编辑',
+			'member.add': '添加成员',
+			'member.remove': '删除',
+			'member.avatar': '头像',
+			'member.custom.key': '成员标识（创建后不可改）',
+			'member.model.unset': '未设置',
+			'member.effort': '思考档位',
+			'member.effort.default': '跟随模型默认',
+			'member.effort.none': '所选模型未提供档位列表；留空即用模型默认',
+			'member.context': '上下文窗口',
+			'member.context.window': '{tokens} tokens（来自该成员会话投影）',
+			'member.context.unknown': '未知；由宿主模型配置决定',
+			'member.error.name': '显示名不能为空',
+			'member.error.nameDuplicate': '显示名重复（按去空格小写比较）',
+			'member.error.key': '成员标识须为小写字母开头，可含数字、下划线与连字符，最长 32 位',
+			'member.error.effort': '档位标识须为字母、数字或 _ . : - ，最长 40 字符',
+			'member.error.limit': '成员总数超过上限 20'
 		};
 		const en = {
             'member.save': "Save",
@@ -8306,11 +8499,10 @@ return {
 			'page.noSession': 'No session to bind yet: open or start one in DSH first (a lead session with an agentTeam projection is preferred).',
 			'member.model.refresh': 'Refresh model catalog',
 			'member.model.loading': 'Reading the model catalog…',
-			'member.model.remote': 'Model catalog failed: the host exposes no session.modelCatalog remote.',
+			'member.model.remote': 'Model catalog failed: the host exposes no models/catalog remote.',
 			'member.model.noProvider': 'No registered model provider detected (no adapter on this host): groups and failures are both empty, so there is nothing to pick.',
 			'member.model.noProviderWithFailure': 'No registered model provider detected (no adapter on this host); load failures: {error}',
 			'member.model.current': 'Current model: ',
-			'member.model.currentUnknown': 'unknown (modelSelection projection absent)',
 			'markdown.copy': 'Copy code',
 			'markdown.copied': 'Copied',
 			'markdown.codeTitle': 'Code block',
@@ -8319,11 +8511,6 @@ return {
 			'markdown.footnotes': 'Footnotes',
 			'member.model.effectActive': 'Applies to this member\'s later turns: the plugin host injects the member model route (attachMemberModel → agent.model.select).',
 			'member.model.failClosed': 'Known risk: if the host lacks the plugin-record capability, the saved override fails closed — that member\'s later turn errors out instead of silently ignoring it.',
-			'settings.tab.members': 'Members',
-			'settings.tab.avatars': 'Avatars',
-			'settings.tab.models': 'Models',
-			'settings.tab.prompts': 'Prompts',
-			'settings.tab.plugin': 'Memory Plugin',
 			'settings.plugin.install': 'Install',
 			'settings.plugin.installing': 'Installing…',
 			'settings.plugin.installed': 'Installed',
@@ -8349,7 +8536,24 @@ return {
 			'member.error.type': 'Unsupported format: PNG / JPEG / WebP only',
 			'member.error.size': 'File too large: source must be at most 2MB',
 			'member.error.decode': 'Could not read the image, try another file',
-			'member.error.tooLarge': 'Still over 48KB after compression, pick a smaller image'
+			'member.error.tooLarge': 'Still over 48KB after compression, pick a smaller image',
+			'member.edit': 'Edit',
+			'member.add': 'Add member',
+			'member.remove': 'Remove',
+			'member.avatar': 'Portrait',
+			'member.custom.key': 'Member key (fixed after creation)',
+			'member.model.unset': 'not set',
+			'member.effort': 'Reasoning effort',
+			'member.effort.default': 'Follow the model default',
+			'member.effort.none': 'The selected model publishes no effort list; empty keeps the model default',
+			'member.context': 'Context window',
+			'member.context.window': '{tokens} tokens (from this member\'s session projection)',
+			'member.context.unknown': 'Unknown; decided by the host model configuration',
+			'member.error.name': 'Display name cannot be empty',
+			'member.error.nameDuplicate': 'Duplicate display name (compared trimmed, lower-cased)',
+			'member.error.key': 'Member key must start with a lower-case letter, then letters, digits, underscore or hyphen, at most 32 chars',
+			'member.error.effort': 'Effort id may use letters, digits and _ . : -, at most 40 chars',
+			'member.error.limit': 'Member count exceeds the limit of 20'
 		};
 
 		const inject = ['slots', 'locale', 'sidebarRightTabs'];
@@ -8394,6 +8598,30 @@ return {
 					memberRemote = remote;
 					return () => { if (memberRemote === remote) memberRemote = null; };
 				}, 'cabinet-ui: model catalog remote');
+			});
+			// 0.3.0-rc.2 moved the catalog off `remote.session.modelCatalog` onto
+			// `remote.models.catalog()` (dsh docs upgrade-guide/v0.2.3-alpha.3/
+			// models-remote). This is a separate inject block on purpose: cordis
+			// `ctx.inject(deps, cb)` re-runs a callback whenever a required
+			// service changes, so a single block listing both namespaces would
+			// re-run on every settings revision. An old host simply has no
+			// `remote.models`, the guard below keeps memberRemote as-is, and the
+			// picker falls back to `remote.session.modelCatalog`.
+			ctx.inject(['remote'], scope => {
+				// Three probes were wrong here, recorded so nobody repeats them:
+				// `'models' in remote` is false on a cordis service proxy (no own
+				// keys); `typeof remote === 'object'` is false too (the proxy wraps
+				// a function); and a method probe cannot tell a stub from a real
+				// namespace. What works is reading `scope.remote.models` directly:
+				// a host without the namespace answers undefined and the guard keeps
+				// the legacy `remote.session.modelCatalog` path in charge, while a
+				// host with it hands over the catalog handle.
+				const models = scope.remote?.models;
+				if (!models) return;
+				scope.effect(() => {
+					memberModelsRemote = models;
+					return () => { if (memberModelsRemote === models) memberModelsRemote = null; };
+				}, 'cabinet-ui: models catalog remote');
 			});
 			// Optional navigation channel for the panel's click-to-open rows. The
 			// manifest inject list above stays untouched: without the workspace

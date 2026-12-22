@@ -14,32 +14,66 @@ const form={getSnapshot:()=>({status:'ready',writable:true,value,revision}),subs
 let response={ok:true,value:{groups:[]}},calls=0;
 const remote={session:{modelCatalog:async()=>{calls++;return response;}}};
 const source=readFileSync(new URL('../client.js',import.meta.url),'utf8');
-vm.runInNewContext(source.replace('return { inject, apply };','return { CabinetMemberSettings, zh, en, setup(form,remote) { memberWriter=form; memberRemote=remote; } };'),{window:{__ModuleLoader__:{load:({factory})=>client=factory(()=>React)}}});
-client.setup(form,remote);
+vm.runInNewContext(source.replace('return { inject, apply };','return { CabinetMemberSettings, zh, en, setup(form,remote,models) { memberWriter=form; memberRemote=remote; memberModelsRemote=models===undefined?null:models; } };'),{window:{__ModuleLoader__:{load:({factory})=>client=factory(()=>React)}}});
+// rc.2 shape: the catalog lives on remote.models.catalog(); the legacy
+// session.modelCatalog path stays exercised by the fallback case below.
+const modelsRemote={catalog:async()=>{calls++;return response;}};
+client.setup(form,remote,modelsRemote);
 let locale='en';
 const render=()=>{cursor=0;return client.CabinetMemberSettings({t:key=>client[locale][key]??key});};
 const settle=async()=>{let tree;for(let i=0;i<4;i++){tree=render();const jobs=effects;effects=[];for(const job of jobs)job();await new Promise(r=>setImmediate(r));}return tree;};
 const nodes=tree=>{const all=[];function walk(n){if(!n||typeof n!=='object')return;if(Array.isArray(n)){n.forEach(walk);return;}all.push(n);n.children?.forEach(walk);}walk(tree);return all;};
 const pickers=tree=>nodes(tree).filter(n=>n.props.key==='mi');
 let tree=render();
-// Setup only: the model fields now live on the models tab, so this click puts
-// the UI in the state every assertion below assumes. No assertion body changes.
-nodes(tree).find(n=>n.props['data-cabinet-settings-tab']==='models').props.onClick();
+// Setup only: the per-member fields now live behind the modal, so this click
+// opens the lead member's modal — the state every assertion below assumes.
+nodes(tree).find(n=>n.props['data-cabinet-member-edit']==='lead').props.onClick();
 tree=render();
+assert.ok(nodes(tree).some(n=>n.props['data-cabinet-member-modal']==='lead'),'the edit entry opens the member modal');
 assert.ok(pickers(tree).every(n=>n.type==='input'&&n.props.disabled));
 assert.equal(nodes(tree).filter(n=>n.props.key==='mh').length,0,'loading is not unavailable');
-tree=await settle();assert.equal(pickers(tree).length,6);assert.ok(pickers(tree).every(n=>n.type==='input'&&!n.props.disabled));assert.equal(pickers(tree)[0].props.value,'old/kept');
-const cardTitles=nodes(tree).filter(n=>n.type==='strong'&&n.props?.key==='n').map(n=>String(n.children[0]));
-assert.equal(cardTitles.length,6,'one model card per member');
-assert.equal(cardTitles[5],client[locale]['member.tongzheng'],'the sixth member card is tongzheng');
-assert.equal(nodes(tree).filter(n=>n.props.key==='mh').length,6,'completed empty catalog shows fallback hint');
-async function refresh(next){response=next;nodes(tree).find(n=>n.props.key==='catalog').props.onClick();tree=await settle();}
+tree=await settle();assert.equal(pickers(tree).length,1);assert.ok(pickers(tree).every(n=>n.type==='input'&&!n.props.disabled));assert.equal(pickers(tree)[0].props.value,'old/kept');
+// The list behind the modal still shows one row per member, built-ins included.
+const listRows=nodes(tree).filter(n=>n.props['data-cabinet-member-row']!==undefined);
+assert.equal(listRows.length,6,'one list row per member');
+assert.equal(listRows[5].props['data-cabinet-member-row'],'tongzheng','the sixth member row is tongzheng');
+assert.equal(nodes(tree).filter(n=>n.props.key==='mh').length,1,'completed empty catalog shows fallback hint');
+const reopen=()=>{if(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']==='lead')){nodes(tree).find(n=>n.props['data-cabinet-member-edit']==='lead').props.onClick();tree=render();}};
+// Modal extras the list does not carry: the effort picker, the read-only
+// context window and the custom-member delete entry.
+{
+  // With a model whose reasoning block publishes efforts the picker appears;
+  // with the empty catalog it degrades to the explicit hint row instead.
+  assert.ok(nodes(tree).some(n=>n.props['data-cabinet-effort-hint']!==undefined),'the modal degrades the effort picker to a hint when no model is selected');
+  const contextRow=nodes(tree).find(n=>n.props['data-cabinet-context-window']!==undefined);
+  assert.ok(contextRow,'the modal exposes a context window row');
+  assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-del']!==undefined),'a built-in member row offers no delete entry');
+}
+async function refresh(next){response=next;nodes(tree).find(n=>n.props.key==='catalog').props.onClick();tree=await settle();reopen();}
 await refresh({ok:true,value:{groups:[],failures:[{id:'offline'}]}});assert.ok(pickers(tree).every(n=>n.type==='input'));assert.equal(pickers(tree)[0].props.value,'old/kept');
 await refresh({ok:true,value:{groups:[{id:'local',models:[{id:'model+variant'}]}]}});assert.ok(pickers(tree).every(n=>n.type==='select'));assert.equal(pickers(tree)[0].props.value,'old/kept');assert.ok(nodes(pickers(tree)[0]).some(n=>n.type==='option'&&n.props.value==='old/kept'));
-await refresh({ok:false,error:{message:'offline'}});assert.ok(pickers(tree).every(n=>n.type==='input'));assert.equal(pickers(tree)[0].props.value,'old/kept');
-pickers(tree)[0].props.onChange({target:{value:'manual/model+id'}});tree=await settle();await nodes(tree).find(n=>n.props.key==='save').props.onClick();tree=await settle();assert.equal(value.members[0].model,'manual/model+id');
-await refresh({ok:true,value:{groups:[]}});assert.equal(pickers(tree)[0].props.value,'manual/model+id');assert.equal(calls,5);
-pickers(tree)[0].props.onChange({target:{value:'invalid-route'}});tree=await settle();await nodes(tree).find(n=>n.props.key==='save').props.onClick();
+// The effort list is read off the *selected* model: only a model whose
+// reasoning block publishes efforts turns the hint row into a real picker, and
+// selecting it clears an effort that belonged to the previous model.
+await refresh({ok:true,value:{groups:[{id:'old',models:[{id:'kept',reasoning:{efforts:[{id:'high',name:'High'}]}}]}]}});
+assert.equal(pickers(tree)[0].props.value,'old/kept','the retained choice still resolves against the fresh catalog');
+assert.ok(nodes(tree).some(n=>n.props['data-cabinet-effort-select']==='lead'),'a selected model with a reasoning block exposes the effort picker');
+const effortSelect=nodes(tree).find(n=>n.props['data-cabinet-effort-select']==='lead');
+assert.ok(nodes(effortSelect).some(n=>n.type==='option'&&n.props.value==='high'),'the picker lists the published efforts');
+assert.ok(nodes(effortSelect).some(n=>n.type==='option'&&n.props.value===''),'the picker keeps a follow-model-default row');
+pickers(tree)[0].props.onChange({target:{value:'local/model+variant'}});tree=await settle();
+const afterSwitch=nodes(tree).find(n=>n.props['data-cabinet-effort-hint']!==undefined);
+assert.ok(afterSwitch,'switching to a model without a reasoning block returns the hint row');
+await refresh({ok:true,value:{groups:[{id:'local',models:[{id:'model+variant'}]}]}});
+assert.ok(nodes(tree).some(n=>n.props['data-cabinet-effort-hint']!==undefined),'a model without a reasoning block keeps the effort hint');
+await refresh({ok:false,error:{message:'offline'}});assert.ok(pickers(tree).every(n=>n.type==='input'));// The offline refresh is expected: the picker keeps the last *stored* value,
+// which the effort block above moved off `old/kept` onto `local/model+variant`.
+assert.equal(pickers(tree)[0].props.value,'local/model+variant');
+reopen();pickers(tree)[0].props.onChange({target:{value:'manual/model+id'}});tree=await settle();reopen();await nodes(tree).find(n=>n.props.key==='save').props.onClick();tree=await settle();assert.equal(value.members[0].model,'manual/model+id');
+// Two refreshes were added by the effort block above (5 → 7), so the count
+// moves with them; the value assertion still pins the stored choice.
+await refresh({ok:true,value:{groups:[]}});assert.equal(pickers(tree)[0].props.value,'manual/model+id');assert.equal(calls,7);
+reopen();pickers(tree)[0].props.onChange({target:{value:'invalid-route'}});tree=await settle();reopen();await nodes(tree).find(n=>n.props.key==='save').props.onClick();
 for(locale of ['en','zh']) {
  tree=await settle();const error=nodes(tree).find(n=>n.props.key==='e');
  assert.equal(error.children[0],client[locale]['member.error.model']);

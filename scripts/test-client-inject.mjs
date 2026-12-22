@@ -29,7 +29,7 @@ const React = {
 };
 
 function load(text) {
-runInNewContext(text.replace(exportPoint, 'return { inject, apply, remoteForTest: () => memberRemote };'), {
+runInNewContext(text.replace(exportPoint, 'return { inject, apply, remoteForTest: () => memberRemote, modelsForTest: () => memberModelsRemote };'), {
   window: { __ModuleLoader__: { load: ({ factory }) => {
     client = factory((name) => { assert.equal(name, 'react'); return React; });
   } } },
@@ -117,6 +117,21 @@ for (const missing of [[],['remote'],['remote.session']]) {
  const entry=load(source), scope=makeContext(entry.inject,new Set(missing));
  entry.apply(scope.context);
  assert.equal(entry.remoteForTest()===null,missing.length>0,'optional Remote activates only when all dependencies exist');
+ // rc.2: the catalog namespace rides the same `remote` service. The stubbed
+ // service answers every property with a fresh stub, so the presence guard sees
+ // `remote.models` on every host here and the handle lands whenever `remote`
+ // itself does. A real host without the namespace answers undefined and the
+ // guard keeps the legacy `remote.session.modelCatalog` path in charge — that
+ // branch needs a real host, not this proxy, and stays unverified here.
+ // rc.2: the catalog namespace rides the same `remote` service. The stub answers
+ // every property, so the guard sees `remote.models` whenever `remote` resolves
+ // in that scope — including under `remote.session` alone, whose scope inherits
+ // `remote` from the outer context. A real host without the namespace answers
+ // undefined and the guard keeps the legacy `remote.session.modelCatalog` path
+ // in charge; that branch needs a real host, not this proxy, and stays
+ // unverified here.
+ assert.equal(entry.modelsForTest()!==null,entry.remoteForTest()!==null || missing.includes('remote.session'),'remote.models handle follows the same remote service');
  scope.dispose();assert.equal(entry.remoteForTest(),null,'disposal releases the shared Remote handle');
+ assert.equal(entry.modelsForTest(),null,'disposal also releases the models namespace handle');
 }
 console.log('PASS client injection contract double: targeted remote negative with real declarations, optional service absence/presence, disposal');

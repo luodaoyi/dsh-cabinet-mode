@@ -92,6 +92,10 @@ const BUREAUX = [
 
 /** Display-name bound; settings writes clamp to the same width. */
 const MAX_NAME_LENGTH = 40;
+/** Members honoured at once: six built-ins plus up to fourteen custom rows. */
+const MEMBER_LIMIT = 20;
+/** Custom rows honoured at once; further custom rows are ignored. */
+const MAX_CUSTOM_MEMBERS = MEMBER_LIMIT - MEMBER_KEYS.length;
 /** Prompt bound, generous but bounded so one field cannot bloat the prompt. */
 const MAX_PROMPT_LENGTH = 4000;
 /** One avatar data URL must stay a small field (96x96 PNG, browser-normalized). */
@@ -133,10 +137,16 @@ function modelRoute(value) {
 /**
  * The configured model route for one bureau key, read fresh on every call so a
  * saved setting applies at the next request boundary of an already-running
- * member instead of only after a restart.
+ * member instead of only after a restart. A member's thinking-effort override
+ * travels with the route, so a configured effort can be applied even when the
+ * route itself is unchanged.
  */
 function memberModel(config, key) {
-	return modelRoute(memberEntries(config).get(key)?.model);
+	const entry = memberEntries(config).get(key);
+	const route = modelRoute(entry?.model);
+	if (route === undefined) return undefined;
+	const effort = entry?.reasoningEffort ?? '';
+	return effort === '' ? route : { ...route, reasoningEffort: effort };
 }
 
 /**
@@ -262,22 +272,79 @@ function clampText(value, limit) {
 	return trimmed.length > limit ? trimmed.slice(0, limit) : trimmed;
 }
 
-/** Normalize the configured `members` array into a key -> { name, prompt } map. */
+/** One thinking-effort identifier: trimmed, bounded, conservative charset. */
+const EFFORT_PATTERN = /^[A-Za-z0-9_.:-]{1,40}$/;
+
+/**
+ * Coerce a stored per-member thinking effort. A long or hostile value (spaces,
+ * control characters, unicode look-alikes) degrades to '' so it can never reach
+ * a request header, matching the tolerance used for name/prompt/model.
+ */
+function clampEffort(value) {
+	if (typeof value !== 'string') return '';
+	const trimmed = value.trim();
+	return EFFORT_PATTERN.test(trimmed) ? trimmed : '';
+}
+
+/** A valid custom member key: lowercase letter, then up to 31 identifier chars. */
+function isValidMemberKey(key) {
+	return typeof key === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(key);
+}
+
+/**
+ * Normalize the configured `members` array into a key -> { name, prompt, mode,
+ * model, reasoningEffort } map. Built-in keys are authoritative; a custom key
+ * (the sixth-plus entry) is accepted only when it parses, does not collide with
+ * a built-in key or an earlier custom entry, and its name is non-empty after
+ * trimming — otherwise a hand-edited list cannot invent a member out of thin
+ * air. At most 20 members are honoured, so one absurd list cannot bloat the
+ * prompt or the settings page.
+ */
 function memberEntries(config) {
 	const raw = readMembers(config);
 	const entries = new Map();
+	const seenNames = new Set();
+	let customCount = 0;
 	for (const entry of raw) {
+		if (entries.size >= MEMBER_LIMIT) break;
 		if (entry === null || typeof entry !== 'object') continue;
 		const key = typeof entry.key === 'string' ? entry.key : '';
-		if (!MEMBER_KEYS.includes(key)) continue;
-		entries.set(key, {
-			name: clampText(entry.name, MAX_NAME_LENGTH),
-			prompt: clampText(entry.prompt, MAX_PROMPT_LENGTH),
-			mode: entry.mode === 'off' || entry.mode === 'custom' ? entry.mode : '',
-			model: clampModel(entry.model)
-		});
+		const name = clampText(entry.name, MAX_NAME_LENGTH);
+		let mode = entry.mode === 'off' || entry.mode === 'custom' ? entry.mode : '';
+		const prompt = clampText(entry.prompt, MAX_PROMPT_LENGTH);
+		const base = { name, prompt, mode, model: clampModel(entry.model), reasoningEffort: clampEffort(entry.reasoningEffort) };
+		if (MEMBER_KEYS.includes(key)) { entries.set(key, base); continue; }
+		// A built-in member is always the built-in one; the same key must not be
+		// shadowed by a custom row, and one display name must never name two rows.
+		if (MEMBER_KEYS.includes(name)) continue;
+		if (!isValidMemberKey(key) || entries.has(key) || (name !== '' && seenNames.has(name))) continue;
+		// A custom row without an explicit mode is inert unless it carries a
+		// prompt: an unlabelled row still renders its own prompt, exactly like
+		// mode:'' on a built-in member.
+		if (mode === '' && prompt === '') continue;
+		if (mode === '') mode = 'custom';
+		if (customCount >= MAX_CUSTOM_MEMBERS) continue;
+		customCount += 1;
+		if (name !== '') seenNames.add(name);
+		base.mode = mode;
+		entries.set(key, base);
 	}
 	return entries;
+}
+
+/**
+ * The custom member key an agent name resolves to, or undefined. Built-in
+ * bureaus always win: a custom row can only claim a name no bureau owns.
+ * Matching is exact on the trimmed display name or the key itself.
+ */
+function customMemberKeyFor(config, name) {
+	const text = typeof name === 'string' ? name.trim() : '';
+	if (text === '' || bureauOf(text).key !== '') return undefined;
+	for (const [key, entry] of memberEntries(config)) {
+		if (MEMBER_KEYS.includes(key)) continue;
+		if (entry.name === text || key === text) return key;
+	}
+	return undefined;
 }
 
 /** Team membership without throwing: non-Team subagents and diagnostics have none. */
@@ -359,21 +426,24 @@ function leadBlock(config) {
  */
 function memberBlock(config, member) {
 	if (member.role === 'lead') return leadBlock(config);
-	const key = bureauOf(member.name).key;
-	if (key === '' || key === 'lead') return '';
+	const text = typeof member.name === 'string' ? member.name : '';
+	const builtIn = bureauOf(text);
+	const key = builtIn.key !== '' && builtIn.key !== 'lead' ? builtIn.key : customMemberKeyFor(config, text);
+	if (key === undefined || key === '') return '';
 	const entry = memberEntries(config).get(key);
 	if (entry !== undefined && entry.mode === 'off') return '';
-	const custom = entry === undefined || entry.mode !== 'custom' ? '' : entry.prompt;
-	const prompt = entry?.mode === 'custom' ? custom : factoryPromptFor(key);
+	// A custom row has no factory duty prompt: it carries its own prompt text.
+	const label = key in MEMBER_LABELS ? MEMBER_LABELS[key] : (entry?.name !== '' ? entry.name : key);
+	const prompt = entry?.mode === 'custom' ? entry.prompt : factoryPromptFor(key);
 	const lines = [];
 	if (entry !== undefined && entry.name !== '') lines.push('你在内阁中的名号：' + entry.name);
-	if (prompt !== '') lines.push(custom !== '' ? '你的专属提示词：\n' + prompt : prompt);
+	if (prompt !== '') lines.push(entry?.mode === 'custom' ? '你的专属提示词：\n' + prompt : prompt);
 	if (key === 'tongzheng') lines.push(associationModeOf(config)
 		? '联想模式当前开启（associationMode=true）：可接首辅派活。'
 		: '联想模式当前关闭（associationMode=false）：不接联想派活、不联想、不触发联想检索。');
 	if (lines.length === 0) return '';
 	return [
-		'【成员配置·' + MEMBER_LABELS[key] + '】',
+		'【成员配置·' + label + '】',
 		...lines,
 		'身份判据以运行时给出的身份提示为准——0.2 为 `You are teammate "<name>".`，0.3 为 `You are a subagent delegated by agent "<parent>".`；本段只补充名号与专属提示词。'
 	].join('\n');
@@ -392,14 +462,16 @@ function sectionText(ctx, config, agent) {
 }
 
 /** Resolve current composition and actual team role, never a cached name. */
-function memberKeyOf(ctx, agent) {
+function memberKeyOf(ctx, config, agent) {
 	if (ctx.get('agentPresets')?.composedPreset(agent.ctx) !== 'cabinet') return undefined;
 	const member = membershipOf(ctx, agent);
 	if (member === undefined) return undefined;
 	if (member.role === 'lead') return 'lead';
 	if (member.role !== 'teammate') return undefined;
 	const key = bureauOf(member.name).key;
-	return key !== '' && key !== 'lead' ? key : undefined;
+	if (key !== '' && key !== 'lead') return key;
+	// No bureau owns this name: a custom member may still claim it.
+	return customMemberKeyFor(config, member.name);
 }
 
 /** Couple one live Cabinet route to one AgentLoop turn signal. */
@@ -414,7 +486,7 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 	const turns = new WeakMap();
 	let disposeNotice;
 	const sameRoute = (a, b) => !!a && !!b && a.provider === b.provider && a.model === b.model;
-	const keyFor = () => { try { return memberKeyOf(ctx, agent); } catch { return undefined; } };
+	const keyFor = () => { try { return memberKeyOf(ctx, config, agent); } catch { return undefined; } };
 	const defaultRoute = () => {
 		const value = ctx.get('agentDefaultModel')?.currentSelection?.() ?? agent.options;
 		return value?.provider && value?.model ? { provider: value.provider, model: value.model, ...(value.reasoningEffort === undefined ? {} : { reasoningEffort: value.reasoningEffort }) } : undefined;
@@ -441,7 +513,7 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 			if (key !== undefined && !state.route) throw new Error('Cabinet: no default model available to clear the member override');
 			state.pending = false;
 			if (signal) controlledSignal = state.route ? signal : undefined;
-			return state.route ? { ...assembled, variables: { ...assembled.variables, provider: state.route.provider, model: state.route.model } } : assembled;
+			return state.route ? { ...assembled, variables: { ...assembled.variables, provider: state.route.provider, model: state.route.model, ...(state.route.reasoningEffort === undefined ? {} : { reasoningEffort: state.route.reasoningEffort }) } } : assembled;
 		} catch (error) { if (signal && turns.get(signal) === state) turns.delete(signal); throw error; }
 	}, { prepend: true });
 	const disposeRequest = agent.ctx.on('agent/request', async (payload, next) => {
@@ -468,6 +540,10 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 		} else routeMemory.delete(agent.id);
 		// Preserve native effort on the same route; a different model must use
 		// its own adapter default rather than another model's effort identifier.
+		// A configured effort always wins, including when the route is unchanged,
+		// because it is an explicit per-member request rather than a side effect
+		// of the model that happened to be selected before.
+		if (state.route.reasoningEffort !== undefined) return { ...resolved, reasoningEffort: state.route.reasoningEffort };
 		if (sameRoute(state.route, resolved)) return resolved;
 		const { reasoningEffort: _oldEffort, ...rest } = resolved;
 		return { ...rest, ...state.route };
@@ -976,7 +1052,7 @@ function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, se
 		sessionApi.appendPluginRecord(agent.session, recordType, value ? { agentId: agent.id, ...value, from: agent.model.current() } : { agentId: agent.id });
 		if (value) routeMemory.set(agent.id, value); else routeMemory.delete(agent.id);
 	};
-	const keyFor = () => { try { return memberKeyOf(ctx, agent); } catch { return undefined; } };
+	const keyFor = () => { try { return memberKeyOf(ctx, config, agent); } catch { return undefined; } };
 	const syncSelection = () => {
 		if (!active) return;
 		refreshOwnership();
@@ -992,7 +1068,10 @@ function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, se
 		const defaults = ctx.get('agentDefaultModel')?.currentSelection?.() ?? agent.options;
 		const desired = override ?? (key === undefined ? previous?.baseline : defaults);
 		if (!desired?.provider || !desired?.model) throw new Error('Cabinet: no model available to restore native selection');
-		const selection = (override || key !== undefined) && sameRoute(desired, current) ? current : {
+		// Same route: keep the native effort unless the member explicitly asks for
+		// one, because an explicit per-member effort is a request, not a side
+		// effect of whichever model happened to be selected before.
+		const selection = (override || key !== undefined) && sameRoute(desired, current) && desired.reasoningEffort === undefined ? current : {
 			provider: desired.provider, model: desired.model,
 			...(desired.reasoningEffort === undefined ? {} : { reasoningEffort: desired.reasoningEffort })
 		};
@@ -1133,4 +1212,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, memberEntries, memberKeyOf, customMemberKeyFor, clampEffort, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
