@@ -10,7 +10,15 @@ assert.equal((await route()).r.model,'model+variant');
 for(const name of ['dalisi-pingshi','dalisi.qing','大理寺评事','大理寺卿']){member={role:'teammate',name};assert.equal((await route()).r.model,'@org/model');}
 for(const name of ['lead','dalisiX','x-dalisi']){member={role:'teammate',name};assert.equal((await route()).r.model,'seed');}
 member={role:'lead',name:'lead'};preset='standard';assert.equal((await route()).r.model,'seed');
-preset='cabinet';config.members=[];assert.deepEqual((await route()).r,defaults);
+// Legacy (no agent.model) hosts: a member route with an effort must take the
+// whole member route, never a partial merge that keeps the native provider/model.
+preset='cabinet';config.members=[{key:'lead',model:'local/model+variant',reasoningEffort:'high'}];
+member={role:'lead',name:'lead'};
+const efforted=await route();
+assert.deepEqual(efforted.r,{provider:'local',model:'model+variant',reasoningEffort:'high'});
+config.members=[{key:'lead',model:'local/model+variant'}];
+assert.deepEqual((await route()).r,{provider:'local',model:'model+variant'});
+config.members=[];assert.deepEqual((await route()).r,defaults);
 services.agentPresets=undefined;assert.equal((await route()).r.model,'seed');
 off();assert.equal(Object.keys(callbacks).length,0);
 const effects=[],events={};services.agents={list:()=>[agent]};

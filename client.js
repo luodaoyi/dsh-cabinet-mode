@@ -6797,7 +6797,6 @@ return {
       if (key in state.draft || AVATAR_KEYS.includes(key)) return false;
       const keys = Object.keys(state.draft);
       if (keys.length >= MEMBER_LIMIT) return false;
-      if (keys.some((other) => other !== key && (state.draft[other].name || '').trim().toLowerCase() === '')) { /* names are checked at save */ }
       state.draft = { ...state.draft, [key]: { name: '', prompt: '', mode: 'custom', model: '', reasoningEffort: '', avatar: '' } };
       state.avatars = { ...state.avatars, [key]: '' };
       changed();
@@ -7858,12 +7857,20 @@ return {
             if (!editorRef.current) editorRef.current = createMemberEditor(memberWriter, () => redraw(n => n + 1));
             const editor = editorRef.current;
             React.useEffect(() => editor.connect(), [editor]);
+            // One close path for every exit: Esc, backdrop, close button and
+            // cancel all drop the in-progress draft before the modal goes away.
+            // Without this the edited fields stay in `editor`'s draft, so saving
+            // a *different* member afterwards would write them into the live
+            // config. `editor.cancel()` is a no-op while busy — the existing
+            // semantic — and restores the form snapshot, which also drops a
+            // freshly added, never-saved custom row.
+            const closeEditor = () => { editor.cancel(); setEditingKey(''); };
             // Esc closes the modal. The listener lives in an effect so the
             // document handler is added once per mount and removed on unmount —
             // no leak, and the modal state itself stays a plain useState.
             React.useEffect(() => {
               if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return undefined;
-              const onKey = (event) => { if (event && event.key === 'Escape') setEditingKey(''); };
+              const onKey = (event) => { if (event && event.key === 'Escape') closeEditor(); };
               document.addEventListener('keydown', onKey);
               return () => document.removeEventListener('keydown', onKey);
             }, []);
@@ -7960,7 +7967,7 @@ return {
 					'aria-modal': 'true',
 					'data-cabinet-member-modal': key,
 					style: { position: 'fixed', inset: 0, zIndex: 60, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,.35)' },
-					onClick: (event) => { if (event && event.target === event.currentTarget) setEditingKey(''); }
+					onClick: (event) => { if (event && event.target === event.currentTarget) closeEditor(); }
 				}, h('div', {
 					key: 'box',
 					style: { width: 'min(560px, 92vw)', maxHeight: '86vh', overflow: 'auto', background: 'var(--dsw-alias-bg-layer-1, light-dark(#ffffff, #26292d))', color: INK, border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.4))', borderRadius: 10, padding: '14px 16px', boxSizing: 'border-box' }
@@ -7969,7 +7976,7 @@ return {
 						h('img', { key: 'a', src: preview, onError: (event) => fallbackAvatar(event.currentTarget, key), alt: '', width: 32, height: 32, style: { width: 32, height: 32, borderRadius: '50%', objectFit: 'cover', flex: 'none' } }),
 						h('strong', { key: 'n', style: { fontSize: 14 } }, isCustom ? (entry.name || key) : t('member.' + key)),
 						h('span', { key: 'gap', style: { flex: 1 } }),
-						h('button', { key: 'close', type: 'button', 'data-cabinet-member-modal-close': '1', style: { fontSize: 11, cursor: 'pointer' }, onClick: () => setEditingKey('') }, t('member.cancel'))
+						h('button', { key: 'close', type: 'button', 'data-cabinet-member-modal-close': '1', style: { fontSize: 11, cursor: 'pointer' }, onClick: () => closeEditor() }, t('member.cancel'))
 					]),
 					errors[key] ? h('div', { key: 'e', role: 'alert', style: { fontSize: 11, color: '#f25a5a', marginBottom: 6 } }, t(errors[key]) || errors[key]) : null,
 					h('fieldset', { key: 'fields', disabled: !ready || busy, style: { border: 0, padding: 0, margin: 0 } }, [
@@ -8080,7 +8087,7 @@ return {
 					]),
 					h('div', { key: 'actions', style: { display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' } }, [
 						h('button', { key: 'save', type: 'button', 'data-cabinet-member-save': '1', disabled: !ready || busy || !dirty || conflict, onClick: () => editor.save() }, t('member.save')),
-						h('button', { key: 'cancel', type: 'button', disabled: busy, onClick: () => setEditingKey('') }, t('member.cancel')),
+						h('button', { key: 'cancel', type: 'button', disabled: busy, onClick: () => closeEditor() }, t('member.cancel')),
 						h('span', { key: 'gap', style: { flex: 1 } }),
 						h('button', { key: 'reset', type: 'button', 'data-cabinet-member-reset': '1', disabled: !ready || busy, onClick: () => resetMember(key) }, t('member.reset'))
 					])

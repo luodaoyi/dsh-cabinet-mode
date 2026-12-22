@@ -195,4 +195,36 @@ assert.equal(ce.remove('lead'),false,'remove() refuses a built-in member');
 assert.equal(ce.remove('scout-2'),true,'remove() drops a custom member');
 assert.equal(Object.hasOwn(ce.state.draft,'scout-2'),false,'the removed key leaves the draft');
 cclose();
-console.log('PASS member v1: custom key/avatar/effort round trip, contract limits on Save, add/remove boundaries');
+// --- close paths: every exit discards the in-progress draft ----------------
+const closeForm=form({members:[
+  {key:'lead',name:'',prompt:'',mode:'',model:''},
+  {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+]},'1');
+const closeEditor=client.createMemberEditor(closeForm,()=>{});
+closeEditor.connect();
+// Edit lead's model, then leave through each close entry in turn. Whatever the
+// path, the abandoned edit must not survive into the live config when another
+// member is saved afterwards.
+for (const exit of ['esc','backdrop','close-button','cancel-button']) {
+  closeEditor.update('lead',{model:'prov/hijacked-'+exit});
+  assert.equal(closeEditor.state.dirty,true,'the edit marks the draft dirty');
+  closeEditor.cancel(); // what closeEditor() does in the UI before clearing editingKey
+  assert.equal(closeEditor.state.dirty,false,'the close path discards the draft');
+  assert.equal(closeEditor.state.draft.lead.model,'','the abandoned model edit is gone from the draft');
+  closeEditor.update('hanlin',{name:'other'});
+  assert.equal(await closeEditor.save(),true,'saving another member after the close succeeds');
+  assert.equal(closeForm.getSnapshot().value.members.find(x=>x.key==='lead').model,'','the live config never received the cancelled model edit');
+  assert.equal(closeForm.getSnapshot().value.members.find(x=>x.key==='hanlin').name,'other','the other member saved its own edit');
+  // Reset the second member for the next round.
+  closeEditor.update('hanlin',{name:''});
+  assert.equal(await closeEditor.save(),true,'the fixture resets between rounds');
+}
+// A freshly added, never-saved custom row must not survive a cancel either.
+assert.equal(closeEditor.add('scout-9'),true,'add() creates the row');
+closeEditor.update('scout-9',{name:'ghost'});
+closeEditor.cancel();
+assert.equal(Object.hasOwn(closeEditor.state.draft,'scout-9'),false,'cancelling drops the never-saved custom row (no ghost row)');
+closeEditor.cancel(); // the UI calls cancel() on every close entry, twice is harmless
+assert.equal(closeEditor.state.dirty,false,'repeated cancel stays clean');
+closeEditor.cancel();
+console.log('PASS close paths: Esc/backdrop/close/cancel all discard the draft; no cancelled edit reaches live config, no ghost custom row');

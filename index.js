@@ -315,9 +315,10 @@ function memberEntries(config) {
 		const base = { name, prompt, mode, model: clampModel(entry.model), reasoningEffort: clampEffort(entry.reasoningEffort) };
 		if (MEMBER_KEYS.includes(key)) { entries.set(key, base); continue; }
 		// A built-in member is always the built-in one; the same key must not be
-		// shadowed by a custom row, and one display name must never name two rows.
+		// shadowed by a custom row, and one display name must never name two rows
+		// (compared case-insensitively so a hand-edited casing cannot split a row).
 		if (MEMBER_KEYS.includes(name)) continue;
-		if (!isValidMemberKey(key) || entries.has(key) || (name !== '' && seenNames.has(name))) continue;
+		if (!isValidMemberKey(key) || entries.has(key) || (name !== '' && seenNames.has(name.toLowerCase()))) continue;
 		// A custom row without an explicit mode is inert unless it carries a
 		// prompt: an unlabelled row still renders its own prompt, exactly like
 		// mode:'' on a built-in member.
@@ -325,7 +326,7 @@ function memberEntries(config) {
 		if (mode === '') mode = 'custom';
 		if (customCount >= MAX_CUSTOM_MEMBERS) continue;
 		customCount += 1;
-		if (name !== '') seenNames.add(name);
+		if (name !== '') seenNames.add(name.toLowerCase());
 		base.mode = mode;
 		entries.set(key, base);
 	}
@@ -540,11 +541,13 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 		} else routeMemory.delete(agent.id);
 		// Preserve native effort on the same route; a different model must use
 		// its own adapter default rather than another model's effort identifier.
-		// A configured effort always wins, including when the route is unchanged,
-		// because it is an explicit per-member request rather than a side effect
-		// of the model that happened to be selected before.
-		if (state.route.reasoningEffort !== undefined) return { ...resolved, reasoningEffort: state.route.reasoningEffort };
-		if (sameRoute(state.route, resolved)) return resolved;
+		// A configured effort always wins on an unchanged route, because it is an
+		// explicit per-member request rather than a side effect of the model that
+		// happened to be selected before. A changed route still takes the whole
+		// member route (which carries its own effort) — never a partial merge.
+		if (sameRoute(state.route, resolved)) {
+			return state.route.reasoningEffort === undefined ? resolved : { ...resolved, reasoningEffort: state.route.reasoningEffort };
+		}
 		const { reasoningEffort: _oldEffort, ...rest } = resolved;
 		return { ...rest, ...state.route };
 	}, { prepend: true });

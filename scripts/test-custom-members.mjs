@@ -78,6 +78,8 @@ for (const key of badKeys) {
 assert.equal(memberEntries({ members: [{ key: 'lead', name: '冒名', mode: 'custom', prompt: 'p' }, CUSTOM] }).get('lead').name, '冒名', ok('built-in key is authoritative'));
 assert.equal(memberEntries({ members: [{ key: 'jiaowu', name: 'lead', mode: 'custom', prompt: 'p' }] }).size, 0, ok('custom row cannot claim a built-in name'));
 assert.equal(memberEntries({ members: [CUSTOM, { ...CUSTOM, key: 'dup' }] }).size, 1, ok('duplicate name rejected'));
+assert.equal(memberEntries({ members: [CUSTOM, { ...CUSTOM, key: 'dup', name: ' 教务司 ' }] }).size, 1, ok('duplicate name rejected after trim'));
+assert.equal(memberEntries({ members: [{ ...CUSTOM, name: 'Jiaowu' }, { ...CUSTOM, key: 'dup', name: 'jiaowu' }] }).size, 1, ok('duplicate name rejected case-insensitively'));
 assert.equal(memberEntries({ members: [CUSTOM, { ...CUSTOM, key: 'jiaowu-2' }] }).size, 1, ok('duplicate key rejected'));
 assert.equal(memberEntries({ members: [{ ...CUSTOM, name: 'n'.repeat(60) }] }).get('jiaowu').name.length, 40, ok('name clamped to 40'));
 assert.equal(memberEntries({ members: [{ ...CUSTOM, mode: 'off' }] }).size, 1, ok('mode off is a valid custom row'));
