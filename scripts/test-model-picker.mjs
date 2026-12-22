@@ -80,5 +80,18 @@ for(locale of ['en','zh']) {
  assert.notEqual(error.children[0],'member.error.model','display translated copy, not the key');
 }
 assert.equal(value.members[0].model,'manual/model+id','invalid Save does not overwrite persisted selection');
+// UI-level close guard: clicking the modal close entry must discard the draft
+// through editor.cancel(), not merely hide the modal. A draft left behind
+// would resurface as the picker value when the same member is reopened.
+reopen();
+pickers(tree)[0].props.onChange({target:{value:'evil/abandoned'}});tree=await settle();
+assert.equal(value.members[0].model,'manual/model+id','a picker change stays draft-only before Save');
+const modalClose=nodes(tree).find(n=>n.props['data-cabinet-member-modal-close']==='1');
+assert.ok(modalClose,'the modal exposes its close entry');
+modalClose.props.onClick();tree=await settle();
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']!==undefined),'the close entry hides the modal');
+assert.equal(value.members[0].model,'manual/model+id','closing the modal never saves the abandoned edit');
+reopen();
+assert.equal(pickers(tree)[0].props.value,'manual/model+id','reopening after close shows the stored route, not the abandoned draft');
 for(const hook of hooks)hook?.cleanup?.();
 console.log('PASS model picker render: loading hint, empty/failure fallback, refresh, retained choices, manual Save and Chinese/English error translation');
