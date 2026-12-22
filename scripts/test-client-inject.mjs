@@ -113,25 +113,16 @@ assert.equal(source.split(marker).length,2);
 const broken=load(source.replace(marker,marker+'\n ctx.remote;'));
 assert.throws(()=>broken.apply(makeContext(broken.inject).context),/cannot get property "remote" without inject/);
 
-for (const missing of [[],['remote'],['remote.session']]) {
+for (const missing of [[],['remote'],['remote.session'],['remote.models']]) {
  const entry=load(source), scope=makeContext(entry.inject,new Set(missing));
  entry.apply(scope.context);
- assert.equal(entry.remoteForTest()===null,missing.length>0,'optional Remote activates only when all dependencies exist');
- // rc.2: the catalog namespace rides the same `remote` service. The stubbed
- // service answers every property with a fresh stub, so the presence guard sees
- // `remote.models` on every host here and the handle lands whenever `remote`
- // itself does. A real host without the namespace answers undefined and the
- // guard keeps the legacy `remote.session.modelCatalog` path in charge — that
- // branch needs a real host, not this proxy, and stays unverified here.
- // rc.2: the catalog namespace rides the same `remote` service. The stub answers
- // every property, so the guard sees `remote.models` whenever `remote` resolves
- // in that scope — including under `remote.session` alone, whose scope inherits
- // `remote` from the outer context. A real host without the namespace answers
- // undefined and the guard keeps the legacy `remote.session.modelCatalog` path
- // in charge; that branch needs a real host, not this proxy, and stays
- // unverified here.
- assert.equal(entry.modelsForTest()!==null,entry.remoteForTest()!==null || missing.includes('remote.session'),'remote.models handle follows the same remote service');
+ const remoteOk=!missing.includes('remote')&&!missing.includes('remote.session');
+ const modelsOk=!missing.includes('remote')&&!missing.includes('remote.models');
+ assert.equal(entry.remoteForTest()!==null,remoteOk,'optional Remote activates only when its declared services exist');
+ assert.equal(entry.modelsForTest()!==null,modelsOk,'models namespace needs both remote and remote.models injected');
  scope.dispose();assert.equal(entry.remoteForTest(),null,'disposal releases the shared Remote handle');
  assert.equal(entry.modelsForTest(),null,'disposal also releases the models namespace handle');
 }
+// Real hosts only expose a nested namespace when the plugin declared it.
+assert.ok(source.includes("ctx.inject(['remote', 'remote.models']"),'the catalog namespace must be a declared inject dependency');
 console.log('PASS client injection contract double: targeted remote negative with real declarations, optional service absence/presence, disposal');

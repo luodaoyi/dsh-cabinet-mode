@@ -8632,16 +8632,16 @@ return {
 			// re-run on every settings revision. An old host simply has no
 			// `remote.models`, the guard below keeps memberRemote as-is, and the
 			// picker falls back to `remote.session.modelCatalog`.
-			ctx.inject(['remote'], scope => {
-				// Three probes were wrong here, recorded so nobody repeats them:
-				// `'models' in remote` is false on a cordis service proxy (no own
-				// keys); `typeof remote === 'object'` is false too (the proxy wraps
-				// a function); and a method probe cannot tell a stub from a real
-				// namespace. What works is reading `scope.remote.models` directly:
-				// a host without the namespace answers undefined and the guard keeps
-				// the legacy `remote.session.modelCatalog` path in charge, while a
-				// host with it hands over the catalog handle.
-				const models = scope.remote?.models;
+			// `remote.models` is its own cordis service (gateway installs the
+			// namespace under the key `remote.<namespace>`), so it must be listed
+			// in the inject dependencies: with only 'remote' declared, cordis
+			// never exposes the nested namespace and real hosts report no
+			// models/catalog remote. Official client UIs inject
+			// ['remote', 'remote.models'] the same way. An old host has no such
+			// service, this callback never runs, and the legacy
+			// `remote.session.modelCatalog` path stays in charge.
+			ctx.inject(['remote', 'remote.models'], scope => {
+				const models = scope.remote?.models ?? scope.get?.('remote.models');
 				if (!models) return;
 				scope.effect(() => {
 					memberModelsRemote = models;
