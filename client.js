@@ -3048,10 +3048,15 @@ window.__ModuleLoader__.load({
 		function isValidMemberKey(key) {
 			return typeof key === 'string' && (AVATAR_KEYS.includes(key) || MEMBER_CUSTOM_KEY_PATTERN.test(key));
 		}
-		/** Coerce a stored effort token to the contract shape or ''. */
+		/** Coerce a stored effort token to the contract shape or ''.
+		 *  Trims first, exactly like the host's `clampEffort` (index.js): a value
+		 *  with stray spaces is normalised rather than rejected, and an all-space
+		 *  value collapses to ''. */
 		function clampMemberEffort(value) {
 			if (value === '' || value === null || value === undefined) return '';
-			return typeof value === 'string' && MEMBER_EFFORT_PATTERN.test(value) ? value : '';
+			if (typeof value !== 'string') return '';
+			const trimmed = value.trim();
+			return trimmed === '' ? '' : (MEMBER_EFFORT_PATTERN.test(trimmed) ? trimmed : '');
 		}
 		/**
 		 * Flatten one runtime model catalog (the official session.modelCatalog
@@ -6848,7 +6853,10 @@ return {
         if (entry.model && clampMemberModel(entry.model) !== entry.model) {
           state.errors[key] = 'member.error.model'; emit(); return false;
         }
-        if (entry.reasoningEffort && clampMemberEffort(entry.reasoningEffort) !== entry.reasoningEffort) {
+        const rawEffort = typeof entry.reasoningEffort === 'string' ? entry.reasoningEffort : '';
+        const effort = rawEffort.trim();
+        if (effort !== rawEffort) state.draft[key] = { ...entry, reasoningEffort: effort };
+        if (effort !== '' && clampMemberEffort(effort) !== effort) {
           state.errors[key] = 'member.error.effort'; emit(); return false;
         }
         const name = (entry.name || '').trim();
@@ -6857,6 +6865,14 @@ return {
           if (!MEMBER_CUSTOM_KEY_PATTERN.test(key)) { state.errors[key] = 'member.error.key'; emit(); return false; }
         }
         if (name !== '') {
+          // A custom member may not claim a built-in office: `bureauOf` matches
+          // the label and every alias (翰林院编修, 工部尚书, works-ui …), and a
+          // name resolving to a bureau would be shadowed by the built-in at
+          // runtime — the office always goes to the built-in. Built-in rows keep
+          // their own names, so the guard only applies to custom keys.
+          if (!AVATAR_KEYS.includes(key) && bureauOfName(name) !== '') {
+            state.errors[key] = 'member.error.nameBuiltin'; emit(); return false;
+          }
           const norm = name.toLowerCase();
           if (seenNames.has(norm)) { state.errors[key] = 'member.error.nameDuplicate'; emit(); return false; }
           seenNames.add(norm);
@@ -8373,6 +8389,7 @@ return {
 			'member.context.unknown': '未知；由宿主模型配置决定',
 			'member.error.name': '显示名不能为空',
 			'member.error.nameDuplicate': '显示名重复（按去空格小写比较）',
+			'member.error.nameBuiltin': '不能使用内置衙门名或别名',
 			'member.error.key': '成员标识须为小写字母开头，可含数字、下划线与连字符，最长 32 位',
 			'member.error.effort': '档位标识须为字母、数字或 _ . : - ，最长 40 字符',
 			'member.error.limit': '成员总数超过上限 20'
@@ -8558,6 +8575,7 @@ return {
 			'member.context.unknown': 'Unknown; decided by the host model configuration',
 			'member.error.name': 'Display name cannot be empty',
 			'member.error.nameDuplicate': 'Duplicate display name (compared trimmed, lower-cased)',
+			'member.error.nameBuiltin': 'Cannot use a built-in office name or alias',
 			'member.error.key': 'Member key must start with a lower-case letter, then letters, digits, underscore or hyphen, at most 32 chars',
 			'member.error.effort': 'Effort id may use letters, digits and _ . : -, at most 40 chars',
 			'member.error.limit': 'Member count exceeds the limit of 20'

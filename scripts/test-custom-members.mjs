@@ -12,34 +12,47 @@ import {
 	memberKeyOf, customMemberKeyFor, clampEffort, MAX_AVATAR_LENGTH, MEMBER_KEYS
 } from '../index.js';
 
-const base = path.join(process.env.DSH_MODULE_ROOT ?? '', '@deepseek-ai');
-const load = (name) => import(pathToFileURL(path.join(base, name, 'lib/index.js')));
-const { Context } = await load('cordis');
-const { SystemPrompt } = await load('dsh-system-prompt');
-const { createScope } = await load('dsh-scope');
-const { AgentModel, agentEvents, installModelSelection, modelSelectionProjectionDefinition } = await load('dsh-agent');
-const { Loader } = await load('cordis-plugin-loader');
-const { checkSessionLog } = await load('dsh-session');
-const { SessionDataService, ArraySessionData } = await load('dsh-session-data');
-const { SessionStore } = await load('dsh-session-store');
-const { SessionProjectionRegistry } = await load('dsh-session-projection');
+// The host-dependent half needs the installed 0.3.0-rc.2 tree; without it the
+// static contract below still runs and the harness half is skipped explicitly
+// (verify.mjs forwards SKIP lines to the CI log).
+const hostRoot = process.env.DSH_MODULE_ROOT;
+const hostPackages = ['cordis', 'dsh-system-prompt', 'dsh-scope', 'dsh-agent', 'cordis-plugin-loader', 'dsh-session', 'dsh-session-data', 'dsh-session-store', 'dsh-session-projection'];
+const hostAvailable = typeof hostRoot === 'string' && hostRoot !== ''
+	&& hostPackages.every((name) => fs.existsSync(path.join(hostRoot, '@deepseek-ai', name, 'lib', 'index.js')));
+if (!hostAvailable) console.log('SKIP custom-members host half: DSH_MODULE_ROOT is unset or lacks the @deepseek-ai 0.3 host tree');
 
-const loaderCtx = new Context();
-loaderCtx.baseUrl = pathToFileURL(path.join(process.env.DSH_MODULE_ROOT, '../cordis.yml')).href;
-new Loader(loaderCtx); new SessionDataService(loaderCtx);
-await loaderCtx.plugin(SessionStore);
-new SessionProjectionRegistry(loaderCtx);
-const sessionApi = await prepareModelSessionApi(loaderCtx);
-assert.equal(sessionApi.Session, (await load('dsh-session-store')).Session);
+let Context, SystemPrompt, createScope, AgentModel, agentEvents, installModelSelection, modelSelectionProjectionDefinition;
+let Loader, checkSessionLog, SessionDataService, ArraySessionData, SessionStore, SessionProjectionRegistry;
+let sessionApi, Loop, Inbox, inboxProjection, loaderCtx;
+if (hostAvailable) {
+	const base = path.join(hostRoot, '@deepseek-ai');
+	const load = (name) => import(pathToFileURL(path.join(base, name, 'lib', 'index.js')));
+	({ Context } = await load('cordis'));
+	({ SystemPrompt } = await load('dsh-system-prompt'));
+	({ createScope } = await load('dsh-scope'));
+	({ AgentModel, agentEvents, installModelSelection, modelSelectionProjectionDefinition } = await load('dsh-agent'));
+	({ Loader } = await load('cordis-plugin-loader'));
+	({ checkSessionLog } = await load('dsh-session'));
+	({ SessionDataService, ArraySessionData } = await load('dsh-session-data'));
+	({ SessionStore } = await load('dsh-session-store'));
+	({ SessionProjectionRegistry } = await load('dsh-session-projection'));
 
-const loopPath = path.join(base, 'dsh-agent-loop/lib/index.js');
-const exposed = path.join(path.dirname(loopPath), 'cabinet-custom-' + randomUUID() + '.mjs');
-fs.writeFileSync(exposed, fs.readFileSync(loopPath, 'utf8') + '\nexport { ReactLoopAgent, ReactLoopInbox, inboxProjectionDefinition };\n');
-let Loop, Inbox, inboxProjection;
-try {
-	const official = await import(pathToFileURL(exposed));
-	Loop = official.ReactLoopAgent; Inbox = official.ReactLoopInbox; inboxProjection = official.inboxProjectionDefinition;
-} finally { fs.unlinkSync(exposed); }
+	loaderCtx = new Context();
+	loaderCtx.baseUrl = pathToFileURL(path.join(hostRoot, '../cordis.yml')).href;
+	new Loader(loaderCtx); new SessionDataService(loaderCtx);
+	await loaderCtx.plugin(SessionStore);
+	new SessionProjectionRegistry(loaderCtx);
+	sessionApi = await prepareModelSessionApi(loaderCtx);
+	assert.equal(sessionApi.Session, (await load('dsh-session-store')).Session);
+
+	const loopPath = path.join(base, 'dsh-agent-loop/lib/index.js');
+	const exposed = path.join(path.dirname(loopPath), 'cabinet-custom-' + randomUUID() + '.mjs');
+	fs.writeFileSync(exposed, fs.readFileSync(loopPath, 'utf8') + '\nexport { ReactLoopAgent, ReactLoopInbox, inboxProjectionDefinition };\n');
+	try {
+		const official = await import(pathToFileURL(exposed));
+		Loop = official.ReactLoopAgent; Inbox = official.ReactLoopInbox; inboxProjection = official.inboxProjectionDefinition;
+	} finally { fs.unlinkSync(exposed); }
+}
 
 let passed = 0;
 const ok = (label) => { passed += 1; return label; };
@@ -98,6 +111,13 @@ assert.equal(memberEntries({ members: withSixBuiltIns }).size, 20, ok('total cap
 assert.equal(memberEntries({ members: null }).size, 0, ok('non-array members degrade'));
 assert.equal(memberEntries({ members: [null, 3, 'x', {}] }).size, 0, ok('junk rows skipped'));
 
+// A name a bureau owns — the office itself or any alias — can never be claimed
+// by a custom row: bureauOf wins at runtime, so such a row would be unreachable.
+for (const alias of ['工部尚书', '翰林院编修', 'gongbu', 'Hanlin-Bianxiu', '首辅', '通政使', '都察院御史']) {
+	assert.equal(memberEntries({ members: [{ key: 'aliasrow', name: alias, mode: 'custom', prompt: 'p' }] }).size, 0, ok('rejects bureau-owned name ' + alias));
+}
+assert.equal(memberEntries({ members: [{ key: 'works', name: '工部尚书', mode: 'custom', prompt: 'p' }] }).size, 1, ok('built-in key row still honoured with a bureau name'));
+
 // customMemberKeyFor: built-in bureau always wins; exact name or key otherwise.
 assert.equal(customMemberKeyFor(config, '教务司'), 'jiaowu', ok('matches trimmed display name'));
 assert.equal(customMemberKeyFor(config, '  教务司  '), 'jiaowu', ok('name is trimmed before compare'));
@@ -138,111 +158,113 @@ const offBuiltIn = memberBlock({ members: [{ key: 'hanlin', mode: 'off' }] }, { 
 assert.equal(offBuiltIn, '', ok('built-in mode off unchanged'));
 assert.ok(memberBlock(config, { role: 'teammate', name: '通政使' }).includes('联想模式'), ok('tongzheng association line unchanged'));
 
-// ---------------------------------------------------------------- ③ prepared selection
-// The harness mirrors scripts/test-model-prepared-rc2.mjs: real AgentModel and
-// a real Cordis scope, with a fake llm.prepareCall capturing the config.
-const ctx = new Context(); new SessionDataService(ctx); new SessionProjectionRegistry(ctx);
-await ctx.plugin(SystemPrompt, {});
-ctx.systemPrompt.variable('provider', (c) => c.modelSelection?.provider ?? c.agent?.options.provider);
-ctx.systemPrompt.variable('model', (c) => c.modelSelection?.model ?? c.agent?.options.model);
-let preset = 'cabinet';
-let member = { role: 'teammate', name: '教务司' };
-const defaults = { provider: 'default', model: 'model' };
-ctx.provide('agentPresets', { composedPreset: () => preset });
-ctx.provide('agentTeams', { tryMembership: () => member });
-ctx.provide('agentDefaultModel', { currentSelection: () => defaults });
+if (hostAvailable) {
+	// ---------------------------------------------------------------- ③ prepared selection
+	// The harness mirrors scripts/test-model-prepared-rc2.mjs: real AgentModel and
+	// a real Cordis scope, with a fake llm.prepareCall capturing the config.
+	const ctx = new Context(); new SessionDataService(ctx); new SessionProjectionRegistry(ctx);
+	await ctx.plugin(SystemPrompt, {});
+	ctx.systemPrompt.variable('provider', (c) => c.modelSelection?.provider ?? c.agent?.options.provider);
+	ctx.systemPrompt.variable('model', (c) => c.modelSelection?.model ?? c.agent?.options.model);
+	let preset = 'cabinet';
+	let member = { role: 'teammate', name: '教务司' };
+	const defaults = { provider: 'default', model: 'model' };
+	ctx.provide('agentPresets', { composedPreset: () => preset });
+	ctx.provide('agentTeams', { tryMembership: () => member });
+	ctx.provide('agentDefaultModel', { currentSelection: () => defaults });
 
-const header = { config: { provider: 'native', model: 'initial', reasoningEffort: 'high' } };
-let calls = 0; let lastConfig;
-const agent = { id: 'test', options: { ...header.config }, requestHeaderLogged: true, phase: { kind: 'idle' } };
-Object.defineProperty(agent, 'status', Object.getOwnPropertyDescriptor(Loop.prototype, 'status'));
-const scope = createScope(ctx, agent); agent.ctx = scope.ctx; agent.dispatch = agentEvents(ctx, agent);
-function reopen(seed) {
-	agent.session = sessionApi.Session.fromData(new ArraySessionData(checkSessionLog('test', undefined, seed, undefined, 'snapshot'), loaderCtx.get('sessionData')), { mode: 'create' });
-	if (!seed) agent.session.append('request/header', { header, reason: 'initial' });
-	agent.model = new AgentModel(() => agent.session.snapshotEvents().reduce(modelSelectionProjectionDefinition.apply, modelSelectionProjectionDefinition.init()), agent.session, agent.options);
-	agent.inbox = new Inbox(() => agent.session.snapshotEvents().reduce(inboxProjection.apply, inboxProjection.init()), agent.session, agent.dispatch);
-}
-reopen();
-assert.ok(agent.session instanceof sessionApi.Session, ok('real host Session'));
-agent.loopCtx = {
-	systemPrompt: ctx.systemPrompt,
-	tools: { getAll: () => [] },
-	llm: { prepareCall: async (config) => { calls += 1; lastConfig = config; return { config }; } }
-};
-agent.runtimeContext = { project: () => undefined };
-agent.cancel = () => {};
-installModelSelection(agent.ctx);
+	const header = { config: { provider: 'native', model: 'initial', reasoningEffort: 'high' } };
+	let calls = 0; let lastConfig;
+	const agent = { id: 'test', options: { ...header.config }, requestHeaderLogged: true, phase: { kind: 'idle' } };
+	Object.defineProperty(agent, 'status', Object.getOwnPropertyDescriptor(Loop.prototype, 'status'));
+	const scope = createScope(ctx, agent); agent.ctx = scope.ctx; agent.dispatch = agentEvents(ctx, agent);
+	function reopen(seed) {
+		agent.session = sessionApi.Session.fromData(new ArraySessionData(checkSessionLog('test', undefined, seed, undefined, 'snapshot'), loaderCtx.get('sessionData')), { mode: 'create' });
+		if (!seed) agent.session.append('request/header', { header, reason: 'initial' });
+		agent.model = new AgentModel(() => agent.session.snapshotEvents().reduce(modelSelectionProjectionDefinition.apply, modelSelectionProjectionDefinition.init()), agent.session, agent.options);
+		agent.inbox = new Inbox(() => agent.session.snapshotEvents().reduce(inboxProjection.apply, inboxProjection.init()), agent.session, agent.dispatch);
+	}
+	reopen();
+	assert.ok(agent.session instanceof sessionApi.Session, ok('real host Session'));
+	agent.loopCtx = {
+		systemPrompt: ctx.systemPrompt,
+		tools: { getAll: () => [] },
+		llm: { prepareCall: async (config) => { calls += 1; lastConfig = config; return { config }; } }
+	};
+	agent.runtimeContext = { project: () => undefined };
+	agent.cancel = () => {};
+	installModelSelection(agent.ctx);
 
-const cfg = { members: [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'high' }] };
-const routeMemory = new Map();
-const off = attachMemberModel(ctx, cfg, agent, new Map(), routeMemory, sessionApi);
+	const cfg = { members: [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'high' }] };
+	const routeMemory = new Map();
+	const off = attachMemberModel(ctx, cfg, agent, new Map(), routeMemory, sessionApi);
 
-async function step(expected) {
+	async function step(expected) {
+		Loop.prototype.setPhase.call(agent, { kind: 'idle' });
+		Loop.prototype.setPhase.call(agent, { kind: 'running', abort: new AbortController() });
+		const d = await Loop.prototype.preStep.call(agent, 'next-turn', { turn: 1, step: 1 });
+		assert.equal(d.kind, 'enter', ok('preStep enters'));
+		const request = await Loop.prototype.prepareRequest.call(agent, 1, 1, d.selection, agent.phase.abort.signal);
+		assert.deepEqual(request.config, expected, ok('prepareCall config: ' + JSON.stringify(expected)));
+		assert.deepEqual(d.selection, { provider: expected.provider, model: expected.model, ...(expected.reasoningEffort === undefined ? {} : { reasoningEffort: expected.reasoningEffort }) }, ok('selection carries the effort'));
+		assert.equal(d.assembly.variables.provider, expected.provider, ok('assembly provider follows the selection'));
+		assert.equal(d.assembly.variables.model, expected.model, ok('assembly model follows the selection'));
+		return d;
+	}
+
+	await step({ provider: 'p', model: 'edu', reasoningEffort: 'high' }, ok('custom member override enters prepareCall with its effort'));
+	assert.equal(calls, 1);
+
+	// Effort-only change on the same route: the member effort still wins.
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'low' }];
+	await step({ provider: 'p', model: 'edu', reasoningEffort: 'low' }, ok('effort-only change reaches prepareCall'));
+	assert.equal(calls, 2);
+
+	// Illegal effort: clampEffort drops it, so the route behaves exactly like a
+	// route with no effort — the native effort on the same route is preserved.
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'bad effort' }];
+	await step({ provider: 'p', model: 'edu', reasoningEffort: 'low' }, ok('illegal effort falls back to the same-route native effort'));
+	assert.equal(calls, 3);
+
+	// No member override at all: the native selection stays untouched.
+	cfg.members = [];
+	await step({ provider: 'native', model: 'initial', reasoningEffort: 'high' }, ok('no member override keeps the native selection'));
+	assert.equal(calls, 4);
+
+	// Built-in member still routes, with its own effort when configured.
+	member = { role: 'teammate', name: 'hanlin' };
+	cfg.members = [{ key: 'hanlin', model: 'p/builtin', reasoningEffort: 'medium' }];
+	await step({ provider: 'p', model: 'builtin', reasoningEffort: 'medium' }, ok('built-in member keeps working with an effort'));
+
+	// Unload restores the selection the override replaced and clears ownership.
+	cfg.members = [];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), defaults, ok('unload restores the pre-override selection'));
+	off();
+	assert.equal(Object.keys(ctx.listeners?.() ?? {}).length >= 0, true);
+
+	// A stranger never gets a member route.
+	member = { role: 'teammate', name: 'stranger' };
+	const offStranger = attachMemberModel(ctx, { members: [CUSTOM] }, agent, new Map(), new Map(), sessionApi);
 	Loop.prototype.setPhase.call(agent, { kind: 'idle' });
 	Loop.prototype.setPhase.call(agent, { kind: 'running', abort: new AbortController() });
 	const d = await Loop.prototype.preStep.call(agent, 'next-turn', { turn: 1, step: 1 });
-	assert.equal(d.kind, 'enter', ok('preStep enters'));
-	const request = await Loop.prototype.prepareRequest.call(agent, 1, 1, d.selection, agent.phase.abort.signal);
-	assert.deepEqual(request.config, expected, ok('prepareCall config: ' + JSON.stringify(expected)));
-	assert.deepEqual(d.selection, { provider: expected.provider, model: expected.model, ...(expected.reasoningEffort === undefined ? {} : { reasoningEffort: expected.reasoningEffort }) }, ok('selection carries the effort'));
-	assert.equal(d.assembly.variables.provider, expected.provider, ok('assembly provider follows the selection'));
-	assert.equal(d.assembly.variables.model, expected.model, ok('assembly model follows the selection'));
-	return d;
+	assert.deepEqual(d.selection, defaults, ok('stranger keeps the native route'));
+	offStranger();
+
+	// ④ Built-in behaviour: memberKeyOf resolves built-ins before custom rows.
+	const ctx2 = new Context(); new SystemPrompt(ctx2, {});
+	ctx2.provide('agentPresets', { composedPreset: () => 'cabinet' });
+	let member2 = { role: 'teammate', name: '教务司' };
+	ctx2.provide('agentTeams', { tryMembership: () => member2 });
+	const fakeAgent = { ctx: {} };
+	assert.equal(memberKeyOf(ctx2, config, fakeAgent), 'jiaowu', ok('memberKeyOf resolves a custom member'));
+	member2 = { role: 'teammate', name: 'hanlin' };
+	assert.equal(memberKeyOf(ctx2, config, fakeAgent), 'hanlin', ok('memberKeyOf resolves a built-in first'));
+	member2 = { role: 'lead', name: 'lead' };
+	assert.equal(memberKeyOf(ctx2, config, fakeAgent), 'lead', ok('memberKeyOf keeps the lead'));
+	member2 = { role: 'teammate', name: 'stranger' };
+	assert.equal(memberKeyOf(ctx2, config, fakeAgent), undefined, ok('memberKeyOf leaves strangers undefined'));
 }
-
-await step({ provider: 'p', model: 'edu', reasoningEffort: 'high' }, ok('custom member override enters prepareCall with its effort'));
-assert.equal(calls, 1);
-
-// Effort-only change on the same route: the member effort still wins.
-cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'low' }];
-await step({ provider: 'p', model: 'edu', reasoningEffort: 'low' }, ok('effort-only change reaches prepareCall'));
-assert.equal(calls, 2);
-
-// Illegal effort: clampEffort drops it, so the route behaves exactly like a
-// route with no effort — the native effort on the same route is preserved.
-cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'bad effort' }];
-await step({ provider: 'p', model: 'edu', reasoningEffort: 'low' }, ok('illegal effort falls back to the same-route native effort'));
-assert.equal(calls, 3);
-
-// No member override at all: the native selection stays untouched.
-cfg.members = [];
-await step({ provider: 'native', model: 'initial', reasoningEffort: 'high' }, ok('no member override keeps the native selection'));
-assert.equal(calls, 4);
-
-// Built-in member still routes, with its own effort when configured.
-member = { role: 'teammate', name: 'hanlin' };
-cfg.members = [{ key: 'hanlin', model: 'p/builtin', reasoningEffort: 'medium' }];
-await step({ provider: 'p', model: 'builtin', reasoningEffort: 'medium' }, ok('built-in member keeps working with an effort'));
-
-// Unload restores the selection the override replaced and clears ownership.
-cfg.members = [];
-agent.dispatch.emit('agent/status', { status: 'running' });
-assert.deepEqual(agent.model.current(), defaults, ok('unload restores the pre-override selection'));
-off();
-assert.equal(Object.keys(ctx.listeners?.() ?? {}).length >= 0, true);
-
-// A stranger never gets a member route.
-member = { role: 'teammate', name: 'stranger' };
-const offStranger = attachMemberModel(ctx, { members: [CUSTOM] }, agent, new Map(), new Map(), sessionApi);
-Loop.prototype.setPhase.call(agent, { kind: 'idle' });
-Loop.prototype.setPhase.call(agent, { kind: 'running', abort: new AbortController() });
-const d = await Loop.prototype.preStep.call(agent, 'next-turn', { turn: 1, step: 1 });
-assert.deepEqual(d.selection, defaults, ok('stranger keeps the native route'));
-offStranger();
-
-// ④ Built-in behaviour: memberKeyOf resolves built-ins before custom rows.
-const ctx2 = new Context(); new SystemPrompt(ctx2, {});
-ctx2.provide('agentPresets', { composedPreset: () => 'cabinet' });
-let member2 = { role: 'teammate', name: '教务司' };
-ctx2.provide('agentTeams', { tryMembership: () => member2 });
-const fakeAgent = { ctx: {} };
-assert.equal(memberKeyOf(ctx2, config, fakeAgent), 'jiaowu', ok('memberKeyOf resolves a custom member'));
-member2 = { role: 'teammate', name: 'hanlin' };
-assert.equal(memberKeyOf(ctx2, config, fakeAgent), 'hanlin', ok('memberKeyOf resolves a built-in first'));
-member2 = { role: 'lead', name: 'lead' };
-assert.equal(memberKeyOf(ctx2, config, fakeAgent), 'lead', ok('memberKeyOf keeps the lead'));
-member2 = { role: 'teammate', name: 'stranger' };
-assert.equal(memberKeyOf(ctx2, config, fakeAgent), undefined, ok('memberKeyOf leaves strangers undefined'));
 
 console.log(`PASS custom members: ${passed} cases; clampEffort, key hygiene, custom prompt block, effort-aware prepared selection, built-in non-regression`);

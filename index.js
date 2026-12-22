@@ -317,7 +317,10 @@ function memberEntries(config) {
 		// A built-in member is always the built-in one; the same key must not be
 		// shadowed by a custom row, and one display name must never name two rows
 		// (compared case-insensitively so a hand-edited casing cannot split a row).
-		if (MEMBER_KEYS.includes(name)) continue;
+		// A name a bureau owns — "工部尚书", "翰林院编修", any alias — can never be
+		// claimed by a custom row either: bureauOf wins at runtime, so such a row
+		// would be silently unreachable.
+		if (MEMBER_KEYS.includes(name) || (name !== '' && bureauOf(name).key !== '')) continue;
 		if (!isValidMemberKey(key) || entries.has(key) || (name !== '' && seenNames.has(name.toLowerCase()))) continue;
 		// A custom row without an explicit mode is inert unless it carries a
 		// prompt: an unlabelled row still renders its own prompt, exactly like

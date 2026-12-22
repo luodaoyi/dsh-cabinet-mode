@@ -7,7 +7,7 @@ const source=readFileSync(new URL('../client.js',import.meta.url),'utf8');
 const sandbox = {
   window:{__ModuleLoader__:{load:({factory})=>{client=factory(()=>({createElement(){}}));}}},
 };
-vm.runInNewContext(source.replace('return { inject, apply };','return { createMemberEditor, setMemberConfig, configuredPrompt, memberLabel, avatarFor, memberAvatarOf, clampMemberModel, modelOptionsOf, BUREAUX, AVATARS };'),sandbox);
+vm.runInNewContext(source.replace('return { inject, apply };','return { createMemberEditor, setMemberConfig, configuredPrompt, memberLabel, avatarFor, memberAvatarOf, clampMemberModel, modelOptionsOf, BUREAUX, AVATARS, zh, en };'),sandbox);
 function form(value, revision='1') {
   let s={value,revision,writable:value!==undefined,status:value===undefined?'loading':'ready'}; const listeners=new Set();
   const f={writes:[],getSnapshot:()=>s,subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn);},
@@ -228,3 +228,42 @@ closeEditor.cancel(); // the UI calls cancel() on every close entry, twice is ha
 assert.equal(closeEditor.state.dirty,false,'repeated cancel stays clean');
 closeEditor.cancel();
 console.log('PASS close paths: Esc/backdrop/close/cancel all discard the draft; no cancelled edit reaches live config, no ghost custom row');
+// --- P2: a custom member may not claim a built-in office name or alias ----
+// The runtime always resolves the office to the built-in row, so a custom row
+// called 工部尚书 / 翰林院编修 / works-ui would be silently shadowed. Save must
+// reject it, with the new bilingual error copy, and leave the live config alone.
+const builtinForm=form({members:[
+  {key:'lead',name:'',prompt:'',mode:'',model:''},
+  {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+]},'1');
+const builtinEditor=client.createMemberEditor(builtinForm,()=>{});
+builtinEditor.connect();
+for (const builtin of ['工部尚书','翰林院编修','works-ui','dali-reviewer','lead']) {
+  builtinEditor.add('scout-3');
+  builtinEditor.update('scout-3',{name:builtin});
+  assert.equal(await builtinEditor.save(),false,'a custom member named "'+builtin+'" cannot be saved');
+  assert.equal(builtinEditor.state.errors['scout-3'],'member.error.nameBuiltin','the rejection names the builtin-name error');
+  assert.equal(Object.hasOwn(builtinForm.getSnapshot().value.members.find(x=>x.key==='scout-3') ?? {},'name'),false,'the rejected Save never reaches the live config');
+  builtinEditor.cancel();
+  assert.equal(Object.hasOwn(builtinEditor.state.draft,'scout-3'),false,'the rejected row is gone after cancel');
+}
+// Built-in rows keep their own names: the guard is custom-key only.
+builtinEditor.update('works',{name:'工部尚书'});
+assert.equal(await builtinEditor.save(),true,'a built-in row may still carry its office name');
+assert.equal(builtinForm.getSnapshot().value.members.find(x=>x.key==='works').name,'工部尚书','the built-in name round-trips');
+// The error copy exists in both dictionaries.
+assert.equal(typeof client.zh['member.error.nameBuiltin'],'string','zh carries the builtin-name error copy');
+assert.equal(typeof client.en['member.error.nameBuiltin'],'string','en carries the builtin-name error copy');
+// --- P3: effort is trimmed before validation, like the host clampEffort ----
+const trimForm=form({members:[{key:'lead',name:'',prompt:'',mode:'',model:'',reasoningEffort:''}]},'1');
+const trimEditor=client.createMemberEditor(trimForm,()=>{});
+trimEditor.connect();
+trimEditor.update('lead',{reasoningEffort:'  high  '});
+assert.equal(await trimEditor.save(),true,'an effort with stray spaces is normalised, not rejected');
+assert.equal(trimForm.getSnapshot().value.members[0].reasoningEffort,'high','the stored effort is the trimmed value');
+trimEditor.update('lead',{reasoningEffort:'   '});
+assert.equal(await trimEditor.save(),true,'an all-space effort collapses to empty');
+assert.equal(Object.hasOwn(trimForm.getSnapshot().value.members[0],'reasoningEffort'),false,'the all-space effort is omitted from the stored payload');
+trimEditor.update('lead',{reasoningEffort:' bad effort! '});
+assert.equal(await trimEditor.save(),false,'a hostile effort still rejects after trim');
+console.log('PASS builtin-name guard and trimmed effort: custom rows reject office names/aliases, built-ins keep theirs, effort matches host clampEffort');
