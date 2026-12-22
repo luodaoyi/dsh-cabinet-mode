@@ -461,7 +461,9 @@ if (existsSync(PATCH_PATH)) {
   // (the old single shared needle did not: it matched whichever copy
   // survived). Also guarded, the whole 轮次效率四法 clause (order-11: write
   // the task card once, reuse the same subagent, batch non-blocking
-  // suggestions, lead does <=2-step jobs).
+  // suggestions, lead does <=2-step jobs — no new delegation round; any
+  // delivery touching code or release config still goes through order-7
+  // checks and non-author independent review).
   // COVERAGE, stated honestly: this is a VERBATIM substring guard over the
   // sentences listed below — it does NOT verify whole-paragraph semantics, and
   // it does NOT assert the four routing scenarios (two-step micro job / one-member
@@ -481,7 +483,7 @@ if (existsSync(PATCH_PATH)) {
     '任务少首辅亲办，任务多才切片：切片以二分为默认起点，不分衙门——执行（工部）、调研（翰林院编修）、评审（大理寺卿／左都御史）都先对半分（调研按主题分半、评审按对象分半、执行按写入范围分半），由首辅汇总整理；任务够多可自然三分、四分，写入范围仍须互斥，有依赖的环节仍串行',
     '不得以不适用冒充通过；门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。②独立语义评审：',
     '不得以不适用冒充通过；门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。②独立语义评审——',
-    '轮次效率四法：①任务书一次写全——开工前把已知要求（外部复审意见、仓库惯例、PR 元数据、门禁清单）全部灌入任务书，砍返工轮；②复用子代理——同衙多轮续用同一子代理（send_message 续聊），不重复 spawn，省冷启动约 34s＋首请求约 22k tokens；③建议攒批——非阻断建议（P2/P3 类）攒一轮一起修，不一轮一推一评；④小活亲办——≤2 步的句号、注释、元数据类按第 3 条首辅亲办，不走整轮评审。',
+    '轮次效率四法：①任务书一次写全——开工前把已知要求（外部复审意见、仓库惯例、PR 元数据、门禁清单）全部灌入任务书，砍返工轮；②复用子代理——同衙多轮续用同一子代理（send_message 续聊），不重复 spawn，省冷启动约 34s＋首请求约 22k tokens；③建议攒批——非阻断建议（P2/P3 类）攒一轮一起修，不一轮一推一评；④小活亲办——≤2 步的句号、注释、元数据类按第 3 条首辅亲办，不另起委派轮；涉及代码或发布配置的交付仍按第 7 条走必要检查和非作者独立评审。',
   ];
   // Fixed-count guard: the ok/bad messages below both read this constant, so
   // the expected count exists in exactly one place. Deleting any needle from the
