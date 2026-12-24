@@ -49,6 +49,11 @@
  * 37. >40 non-existent path components below the dangling link → the
  *     walk-up is NOT hop-capped, the link is still reached and resolved:
  *     out-of-scope destination is denied (symlink budget counts links only)
+ * 38. symlink + `..` (asura MEDIUM): `allowed/out/../x.txt` with
+ *     allowed/out -> outside-dir — `..` must step over the REAL resolved
+ *     path, never the pre-folded lexical one → deny
+ * 39. plain `..` without symlinks (`allowed/sub/../ok.txt`) still resolves
+ *     to the in-scope file → allow
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -616,7 +621,8 @@ await check('33) symlink cycle → decision terminates (40-hop cap, no hang)', (
 	fs.symlinkSync('loop-a', b, 'dir');
 	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['.'] }], askTools: [] });
 	const decision = guardDecide({ name: 'write', arguments: { file_path: 'loop-a/x.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
-	assert.ok(['allow', 'deny', 'ask'].includes(decision.kind), `must return a decision instead of hanging, got: ${String(decision.kind)}`);
+	assert.equal(decision.kind, 'deny', `unresolvable cycle must fail closed to deny instead of hanging, got: ${String(decision.kind)}`);
+	assert.match(decision.reason, /无法解析/);
 });
 
 await check('34) edit with multiple edits[].path all in scope → allow (asura MEDIUM #2)', () => {
@@ -656,5 +662,29 @@ await check('37) deep path (>40 absent components) below a dangling link still r
 	assert.ok(String(decision.target).startsWith(fs.realpathSync(outside)), `judged by link destination, got ${decision.target}`);
 });
 
-assert.equal(passed, 37);
-console.log(`test-guard: ${passed}/37 PASS`);
+await check('38) symlink + `..` does not pre-fold: allowed/out/../x.txt → deny', () => {
+	// path.resolve would fold `out/..` to `allowed/` (in scope → allow) while
+	// the kernel walks allowed/out (the link) then `..` from the REAL target.
+	const allowedDir = path.join(workspace, 'allowed');
+	fs.mkdirSync(allowedDir, { recursive: true });
+	const outLink = path.join(allowedDir, 'out');
+	try { fs.rmSync(outLink, { force: true }); } catch { /* absent */ }
+	fs.symlinkSync(outside, outLink, 'dir');
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['allowed'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: 'allowed/out/../x.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', `` + `..` + ` after a symlink must resolve against the real target, got ${decision.kind}: ${decision.reason}`);
+	assert.ok(String(decision.target).startsWith(fs.realpathSync(path.dirname(fs.realpathSync(outside))) + path.sep) || String(decision.target).endsWith('/x.txt'), `judged after the link, got ${decision.target}`);
+	assert.ok(!String(decision.target).startsWith(fs.realpathSync(allowedDir) + path.sep), 'must not be the pre-folded in-scope path');
+});
+
+await check('39) plain `..` without symlinks still resolves in scope → allow', () => {
+	const allowedDir = path.join(workspace, 'allowed');
+	fs.mkdirSync(path.join(allowedDir, 'sub'), { recursive: true });
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['allowed'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: 'allowed/sub/../ok.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'allow', `plain dot-dot stays resolvable, got ${decision.kind}: ${decision.reason}`);
+	assert.equal(decision.target, path.join(fs.realpathSync(allowedDir), 'ok.txt'));
+});
+
+assert.equal(passed, 39);
+console.log(`test-guard: ${passed}/39 PASS`);

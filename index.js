@@ -1062,44 +1062,70 @@ function guardTargetsOf(tool, args) {
  * missing last segment slip past a scope prefix; resolving the ancestor keeps
  * both symlinked prefixes and symlinked targets judged by their real location.
  */
+/**
+ * Component-by-component canonical resolution — returns the real path or
+ * null when the path cannot be resolved (symlink budget exhausted), so the
+ * caller fails closed instead of falling back to a lexical path that could
+ * sit inside a scope prefix while the kernel writes elsewhere.
+ *
+ * `..` is NEVER folded before symlink expansion (asura MEDIUM): each name is
+ * resolved left-to-right against the already-real prefix, a symlink is
+ * expanded by splicing its target's components in front of the remaining
+ * ones (absolute targets restart from /), and only then does `..` step back
+ * over the REAL path — matching the kernel's own walk. A not-yet-existing
+ * tail (fresh file) is appended lexically once nothing exists to resolve;
+ * `..` inside that tail steps back lexically too (the kernel would ENOENT
+ * such a write, so it cannot escape).
+ */
 function guardCanonical(absolute) {
-	const start = path.resolve(absolute);
-	let existing = start;
-	const rest = [];
-	// The cap counts ONLY symlink jumps — parent walk-up steps are bounded by
-	// the path depth (each strips one component toward /, terminating at the
-	// root check) and must never consume the budget, or a deep path would
-	// exhaust it before reaching the link and skip canonicalization.
+	// `absolute` arrives un-folded from guardNormalize/guardPrefixHit — split
+	// it as-is; resolving here would re-introduce the pre-fold bypass.
+	let resolved = path.sep;
+	let pending = String(absolute).split(path.sep).filter((part) => part !== '');
+	let missingTail = false;
 	let linkHops = 0;
-	for (;;) {
-		try {
-			const real = fs.realpathSync(existing);
-			return rest.length === 0 ? real : path.join(real, ...rest.reverse());
-		} catch {
-			// A dangling symlink (or one whose target subtree is missing) is
-			// not "nonexistent" — lstat sees the link itself, readlink gives
-			// its destination; keep resolving from the destination so the
-			// judged path is where the write would really land (asura MEDIUM #1).
-			try {
-				if (fs.lstatSync(existing).isSymbolicLink()) {
-					if (linkHops >= 40) return start;
-					linkHops += 1;
-					const target = fs.readlinkSync(existing);
-					existing = path.isAbsolute(target) ? target : path.resolve(path.dirname(existing), target);
-					continue;
-				}
-			} catch { /* not a link / unreadable — fall through to walk-up */ }
-			const parent = path.dirname(existing);
-			if (parent === existing) return start;
-			rest.push(path.basename(existing));
-			existing = parent;
+	while (pending.length > 0) {
+		const name = pending.shift();
+		if (name === '.' || name === '') continue;
+		if (name === '..') {
+			resolved = path.dirname(resolved);
+			continue;
 		}
+		if (missingTail) {
+			resolved = resolved === path.sep ? path.sep + name : resolved + path.sep + name;
+			continue;
+		}
+		const candidate = resolved === path.sep ? path.sep + name : resolved + path.sep + name;
+		try {
+			resolved = fs.realpathSync(candidate);
+			continue;
+		} catch { /* missing or a link — inspect below */ }
+		try {
+			if (fs.lstatSync(candidate).isSymbolicLink()) {
+				linkHops += 1;
+				if (linkHops > 40) return null;
+				const target = fs.readlinkSync(candidate);
+				if (path.isAbsolute(target)) resolved = path.sep;
+				pending.unshift(...target.split(path.sep).filter((part) => part !== '' && part !== '.'));
+				continue;
+			}
+		} catch { /* unreadable / vanished — treat as a fresh tail */ }
+		// Nothing exists at this component: append the rest lexically (new file).
+		resolved = candidate;
+		missingTail = true;
 	}
+	return resolved;
 }
 
-/** Resolve to a canonical absolute path; the nearest existing ancestor is realpathed. */
+/**
+ * Canonical absolute path for judgment, or null when unresolvable — the
+ * caller treats null as out-of-scope (deny/ask), never as "lexical pass".
+ */
 function guardNormalize(target, workspace) {
-	return guardCanonical(path.isAbsolute(target) ? path.resolve(target) : path.resolve(workspace, target));
+	// String-join, never path.resolve/path.join: both pre-fold `..` BEFORE the
+	// symlink is expanded, which is exactly the bypass (asura MEDIUM).
+	const absolute = path.isAbsolute(target) ? target : workspace + path.sep + target;
+	return guardCanonical(absolute);
 }
 
 /** Strip every trailing path separator except the root itself. */
@@ -1117,10 +1143,15 @@ function stripTrailingSeps(p) {
 function guardPrefixHit(target, prefixes, workspace) {
 	const hit = stripTrailingSeps(target);
 	for (const prefix of prefixes) {
-		const absolute = path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(workspace, prefix);
-		// Same ancestor-realpath rule as targets: a symlinked prefix resolves
-		// to its real location before the containment check.
-		const trimmed = stripTrailingSeps(guardCanonical(absolute));
+		// Same no-pre-fold rule as targets: join by string, let guardCanonical
+		// resolve component by component.
+		const absolute = path.isAbsolute(prefix) ? prefix : workspace + path.sep + prefix;
+		// Same component rule as targets: a symlinked prefix resolves to its
+		// real location; an unresolvable prefix (null) can contain nothing —
+		// fail closed by never matching it.
+		const canonicalPrefix = guardCanonical(absolute);
+		if (canonicalPrefix === null) continue;
+		const trimmed = stripTrailingSeps(canonicalPrefix);
 		if (hit === trimmed) return true;
 		if (trimmed === path.sep ? hit.startsWith(path.sep) : hit.startsWith(trimmed + path.sep)) return true;
 	}
@@ -1155,13 +1186,13 @@ function guardDecide(exec, guard, workspace, member) {
 	const judged = rawTargets.map((raw) => ({ raw, norm: guardNormalize(raw, workspace) }));
 	const own = guard.scopes.filter((scope) => guardMatchName(resolvedMember, scope.name));
 	const allowList = guard.scopes.map((scope) => `${scope.name} → ${scope.write.join(', ')}`).join('；') || '(未配置)';
-	const inside = (entry) => entry.norm !== '' && own.some((scope) => guardPrefixHit(entry.norm, scope.write, workspace));
+	const inside = (entry) => entry.norm !== null && entry.norm !== '' && own.some((scope) => guardPrefixHit(entry.norm, scope.write, workspace));
 	const outside = judged.filter((entry) => !inside(entry));
 	const targetField = judged.length > 1 ? judged.map((entry) => entry.norm) : (judged[0]?.norm ?? '');
 	if (judged.length > 0 && outside.length === 0) {
 		return { ...base, kind: 'allow', target: targetField, reason: `写入范围内：${rawTargets.join('、')}` };
 	}
-	const badList = outside.length > 0 ? outside.map((entry) => entry.raw).join('、') : '(无路径)';
+	const badList = outside.length > 0 ? outside.map((entry) => entry.norm === null ? `${entry.raw}（路径无法解析）` : entry.raw).join('、') : '(无路径)';
 	const miss = `目标「${badList}」不在允许写入范围；允许范围：${allowList}`;
 	if (guard.mode === 'ask') {
 		return { ...base, kind: 'ask', target: targetField, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 越界，${miss}` };
