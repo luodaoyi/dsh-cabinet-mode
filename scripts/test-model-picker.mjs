@@ -141,5 +141,42 @@ residualSelect.props.onChange({target:{value:''}});tree=await settle();
 await nodes(tree).find(n=>n.type==='button'&&n.props.key==='save').props.onClick();tree=await settle();
 assert.equal(value.members[0].reasoningEffort,undefined,'clearing the residual effort makes Save omit reasoningEffort');
 assert.equal(value.members[0].model,'manual/model+id','the model survives the effort-only Save');
+// Audit (1): the list page needs its own save/cancel — the association switch
+// and row removal edit the draft outside the modal, whose Save button is
+// unreachable from here.
+const assocSwitch=nodes(tree).find(n=>n.props['data-cabinet-association-switch']==='1');
+assert.ok(assocSwitch,'the association switch lives on the list page');
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-list-bar']!==undefined),'no save bar while the list draft is clean');
+assocSwitch.props.onChange({target:{checked:true}});tree=await settle();
+let listBar=nodes(tree).find(n=>n.props['data-cabinet-list-bar']!==undefined);
+assert.ok(listBar,'a dirty list draft shows the save bar');
+assert.ok(nodes(listBar).find(n=>n.props['data-cabinet-list-save']==='1'),'the bar carries a save entry');
+assert.ok(nodes(listBar).find(n=>n.props['data-cabinet-list-cancel']==='1'),'the bar carries a cancel entry');
+nodes(listBar).find(n=>n.props['data-cabinet-list-cancel']==='1').props.onClick();tree=await settle();
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-list-bar']!==undefined),'list cancel discards the draft and hides the bar');
+assert.notEqual(value.associationMode,true,'list cancel never persists the switch');
+assocSwitch.props.onChange({target:{checked:true}});tree=await settle();
+nodes(tree).find(n=>n.props['data-cabinet-list-save']==='1').props.onClick();tree=await settle();
+assert.equal(value.associationMode,true,'list save persists the association switch');
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-list-bar']!==undefined),'the bar disappears once the draft is clean');
+// Audit (2): typing a new provider/id by hand clears the stale effort, the
+// same rule the catalog select already applies.
+await form.mutate([{op:'set',path:['members'],value:[{key:'lead',model:'manual/model+id',reasoningEffort:'high'}]}],revision);
+tree=await settle();
+const effortNow=()=>nodes(tree).find(n=>n.props['data-cabinet-effort-select']==='lead');
+assert.equal(effortNow().props.value,'high','the stored effort is visible before the hand-typed change');
+pickers(tree)[0].props.onChange({target:{value:'manual/renamed'}});tree=await settle();
+assert.equal(effortNow().props.value,'','a hand-typed provider/id clears the stale effort');
+// Audit (3): resetting a custom row from its own modal must close it — the row
+// leaves the draft, and the modal would render a fallback stub for nothing.
+nodes(tree).find(n=>n.props['data-cabinet-member-add']==='1').props.onClick();tree=await settle();
+assert.ok(nodes(tree).some(n=>n.props['data-cabinet-member-modal']==='custom1'),'adding a custom row opens its modal');
+nodes(tree).find(n=>n.props['data-cabinet-member-reset']==='1').props.onClick();tree=await settle();
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']!==undefined),'resetting the custom row closes its modal');
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-row']==='custom1'),'no ghost custom row remains in the list');
+// Resetting a built-in keeps its modal open (the row still exists).
+nodes(tree).find(n=>n.props['data-cabinet-member-edit']==='lead').props.onClick();tree=await settle();
+nodes(tree).find(n=>n.props['data-cabinet-member-reset']==='1').props.onClick();tree=await settle();
+assert.ok(nodes(tree).some(n=>n.props['data-cabinet-member-modal']==='lead'),'resetting a built-in keeps its modal open');
 for(const hook of hooks)hook?.cleanup?.();
 console.log('PASS model picker render: loading hint, empty/failure fallback, refresh, retained choices, manual Save and Chinese/English error translation');

@@ -437,7 +437,10 @@ function memberBlock(config, member) {
 	const entry = memberEntries(config).get(key);
 	if (entry !== undefined && entry.mode === 'off') return '';
 	// A custom row has no factory duty prompt: it carries its own prompt text.
-	const label = key in MEMBER_LABELS ? MEMBER_LABELS[key] : (entry?.name !== '' ? entry.name : key);
+	// Own-property only: a custom key such as `constructor` lives on the
+	// prototype chain, and `key in MEMBER_LABELS` would hand back Object's
+	// constructor as the member's display name.
+	const label = Object.hasOwn(MEMBER_LABELS, key) ? MEMBER_LABELS[key] : (entry?.name !== '' ? entry.name : key);
 	const prompt = entry?.mode === 'custom' ? entry.prompt : factoryPromptFor(key);
 	const lines = [];
 	if (entry !== undefined && entry.name !== '') lines.push('你在内阁中的名号：' + entry.name);

@@ -7937,8 +7937,16 @@ return {
             const update = (key, patch) => editor.update(key, patch);
             const writeAvatar = (key, url) => editor.avatar(key, url);
             const pickFile = (key, file) => editor.upload(key, file);
-            const resetMember = key => editor.reset(key);
-            const resetAll = () => editor.reset();
+            // Resetting a custom row removes it from the draft; the modal must go with
+            // it or it renders a fallback stub for a member that no longer exists.
+            const resetMember = key => {
+              editor.reset(key);
+              if (key && editingKey === key && !Object.hasOwn(editor.state.draft, key)) setEditingKey('');
+            };
+            const resetAll = () => {
+              editor.reset();
+              if (editingKey !== '' && !Object.hasOwn(editor.state.draft, editingKey)) setEditingKey('');
+            };
 			const promptOf = (key) => {
 				const mode = draft[key].mode;
 				if (mode === 'off') return '';
@@ -8073,7 +8081,9 @@ return {
 							}()) : h('input', {
 								key: 'mi', type: 'text', disabled: modelCatalog === undefined, value: entry.model, maxLength: 200,
 								placeholder: 'provider/id', style: inputStyle,
-								onChange: (event) => update(key, { model: event && event.target ? event.target.value : '' })
+								// Same rule as the catalog select: a new model invalidates an effort picked
+									// for the previous one, so a hand-typed route change must clear it too.
+									onChange: (event) => update(key, { model: event && event.target ? event.target.value : '', reasoningEffort: '' })
 							}),
 							manual ? h('div', {
 								key: 'mh', role: 'status',
@@ -8220,6 +8230,21 @@ return {
 					},
 					style: { fontSize: 11, cursor: 'pointer', marginTop: 2 }
 				}, t('member.add')),
+				// List-level save/cancel: the association switch and the row removal
+				// button edit the draft from this page, while the only other Save
+				// button lives inside the per-member modal. Without this bar those
+				// edits are stranded (audit: no save entry outside the modal).
+				...(dirty ? [h('div', {
+					key: 'listbar',
+					'data-cabinet-list-bar': '1',
+					style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }
+				}, [
+					h('button', { key: 'list-save', type: 'button', 'data-cabinet-list-save': '1', disabled: !ready || busy || conflict, onClick: () => { void editor.save(); } }, t('member.save')),
+					h('button', { key: 'list-cancel', type: 'button', 'data-cabinet-list-cancel': '1', disabled: !ready || busy, onClick: () => editor.cancel() }, t('member.cancel')),
+					...Object.keys(errors).map((memberKey) => h('span', {
+						key: 'err-' + memberKey, role: 'alert', style: { fontSize: 11, color: '#f25a5a' }
+					}, t(errors[memberKey])))
+				])] : []),
 				// The memory-plugin card sits at the bottom of the page, after the
 				// member list and the association switch — no tab hides it anymore.
 				h(MemoryPluginCard, { key: 'memory-plugin', t }),

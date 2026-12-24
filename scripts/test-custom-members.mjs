@@ -142,6 +142,12 @@ const block = memberBlock(config, { role: 'teammate', name: '教务司' });
 assert.ok(block.startsWith('【成员配置·教务司】'), ok('custom block header uses the entry name'));
 assert.ok(block.includes('你的专属提示词：\n教务司专属提示词：只做排课。'), ok('custom prompt rendered'));
 assert.ok(block.includes('你在内阁中的名号：教务司'), ok('custom name line'));
+// Audit (LOW): a custom key that exists on Object.prototype must not be
+// resolved through the prototype chain — `key in MEMBER_LABELS` returned the
+// constructor function as the member's label.
+const ctorBlock = memberBlock({ members: [{ ...CUSTOM, key: 'constructor', name: '造物者' }] }, { role: 'teammate', name: '造物者' });
+assert.ok(ctorBlock.includes('【成员配置·造物者】'), ok('prototype-chain key labels from the entry name'));
+assert.ok(!ctorBlock.includes('function'), ok('the label never leaks a prototype property'));
 assert.equal(memberBlock({ members: [] }, { role: 'teammate', name: '教务司' }), '', ok('unconfigured custom name -> empty block'));
 assert.equal(memberBlock(config, { role: 'teammate', name: 'stranger' }), '', ok('stranger -> empty block'));
 assert.equal(memberBlock({ members: [{ ...CUSTOM, mode: 'off' }] }, { role: 'teammate', name: '教务司' }), '', ok('mode off -> empty block'));
