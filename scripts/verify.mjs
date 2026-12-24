@@ -448,10 +448,14 @@ if (existsSync(PATCH_PATH)) {
   else bad('missing-card path sentence', `missing ${missingCardMissing.length} of ${missingCardSentences.length} verbatim sentence(s) — a deleted sentence must fail`);
 
   // Slice-gain dispatch rule: the lead computes the slice gain
-  // before dispatching and only *parallel*-dispatches when the slices are
-  // write-exclusive and each slice >= 2 steps; <=2-step micro jobs may be
-  // executed directly without re-confirming for dispatch only.
-  // Three guarded needles (12 -> 13): the 门禁分工 split of gate work
+  // before dispatching; only *parallel*-dispatches when the slices are
+  // write-exclusive, each slice >= 2 steps, and there are >= 2 distinct
+  // recipients; a task with only 1 slice, 1 recipient or a serial chain is not
+  // split (whole task to one member; ≤2-step micro jobs may be handled by the
+  // lead per rule 3); <=2-step micro jobs may be executed directly without
+  // re-confirming for dispatch only. It also guards the granularity sentences
+  // forbidding single-operation tasks / a subagent per operation.
+  // Three added needles (11 -> 14): the 门禁分工 split of gate work
   // (author runs everything / re-check only spot-checks / final check one
   // full run) is appended as the last sentence of mechanical gate ①, and the
   // 门禁分工 sentence appears TWICE in cordis.patch.yml — once in 职责七
@@ -471,15 +475,16 @@ if (existsSync(PATCH_PATH)) {
   // are rule-text reasoning only, with no automated assertion here.
   // The key sentences below are guarded verbatim; add new ones here.
   const sliceGainSentences = [
-    '派活前先算切片收益',
-    '收益＝各片并行省下的墙钟',
-    '收益＝各片并行省下的墙钟 −（每路冷启动约34s＋首请求约22k tokens＋任务书编制＋回报汇总）。',
+    '派活前先算切片收益：收益＝各片并行省下的墙钟 −（每路冷启动约34s＋首请求约22k tokens＋任务书编制＋回报汇总）。',
     '能切成≥2个写入互斥且每片≥2步的片才并行派，且同一条 assistant message 一次性全发；',
     '同一文件禁止两路并行写',
     '此例外不替代宿主权限，也不替代原本需要的用户确认',
     '≤2 步的小活首辅可直接执行，无需为了分派再确认',
-    '（>2 步仍须按第 3 条先获用户同意）',
-    '（非并行的单人委派与有依赖的串行委派不受此限，仍按第 3 条委派）',
+    '拆解最小单位是可独立交付的完整任务片（≥2 步、写入范围互斥）',
+    '禁止把单个操作、单条命令或同一文件里的连续小步切成单独任务，禁止为单个操作单独创建子智能体',
+    '并行片（≥2 片）须分给≥2 名不同阁臣（不同会话）各领一片，同一接收者不得领多片',
+    '拆完只有 1 片、只有 1 名接收者或只能串行的，不拆：整件事一次交一名对应阁臣；≤2 步小活按第 3 条可由首辅亲办，>2 步确需首辅亲办须按第 3 条先获用户同意',
+    '或每片盖不过固定开销的，同样不拆：整件事一次交一名对应阁臣；>2 步确需首辅亲办仍须按第 3 条先获用户同意',
     '任务少首辅亲办，任务多才切片：切片以二分为默认起点，不分衙门——执行（工部）、调研（翰林院编修）、评审（大理寺卿／左都御史）都先对半分（调研按主题分半、评审按对象分半、执行按写入范围分半），由首辅汇总整理；任务够多可自然三分、四分，写入范围仍须互斥，有依赖的环节仍串行',
     '不得以不适用冒充通过；门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。②独立语义评审：',
     '不得以不适用冒充通过；门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。②独立语义评审——',
@@ -490,12 +495,12 @@ if (existsSync(PATCH_PATH)) {
   // array used to leave the substring guard green (the guard only checks that
   // the *remaining* needles are present); this assertion turns that silent
   // downgrade into a hard failure.
-  const EXPECTED_SLICE_GAIN_COUNT = 13;
+  const EXPECTED_SLICE_GAIN_COUNT = 14;
   if (sliceGainSentences.length !== EXPECTED_SLICE_GAIN_COUNT) {
     bad('slice-gain needle count', `expected ${EXPECTED_SLICE_GAIN_COUNT} needles, actual ${sliceGainSentences.length} — a needle was added or removed; the guard must not silently drift`);
   }
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${EXPECTED_SLICE_GAIN_COUNT} needles (actual ${sliceGainSentences.length}): gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, non-parallel/serial delegation clarification, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios`);
+  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${EXPECTED_SLICE_GAIN_COUNT} needles (actual ${sliceGainSentences.length}): gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, slice granularity / >=2 distinct recipients, one-slice/serial routing, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios`);
   else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail (substring guard only: no whole-paragraph semantics, no four-scenario assertions; expected ${sliceGainSentences.length} sentences)`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
