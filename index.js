@@ -993,10 +993,15 @@ function guardTargetsOf(tool, args) {
 	}
 	// DSH 0.3 apply_patch carries the whole patch as `{input}`; extract every
 	// file header line (Add/Update/Delete/Move) — a patch may touch many files.
+	// Each line is trimmed before header matching, mirroring the host parser
+	// (dsh-fs-patch parse.ts trims per line): an indented header must still
+	// be extracted, never skipped — over-extraction fails closed, skipping
+	// would let an indented out-of-scope path slip through unjudged.
 	if (tool === 'apply_patch' && typeof args.input === 'string') {
 		const paths = [];
 		for (const line of args.input.split(/\r?\n/)) {
-			const match = /^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$/.exec(line);
+			const trimmed = line.trim();
+			const match = /^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$/.exec(trimmed);
 			if (match !== null) {
 				const p = (match[1] ?? match[2] ?? '').trim();
 				if (p !== '' && !paths.includes(p)) paths.push(p);
@@ -1221,11 +1226,12 @@ function makeCabinetGuardListener({ ctx, config, audit, workspace, fallback }) {
 		// ask: hand the decision to the shared pipeline (serviceAsk →
 		// approval.request). Audit records 'ask' only — the approval outcome
 		// belongs to the host pipeline and is never claimed here. The append
-		// itself must land first: a write whose 'ask' row cannot be persisted
-		// is refused (same fail-closed rule as the allow branch), otherwise an
-		// approved write would run with no audit trail.
+		// itself must land first for EVERY ask (write tools and askTools alike
+		// — e.g. an askTools-configured bash): an 'ask' row that cannot be
+		// persisted is refused, otherwise the approval round-trip would run
+		// with no audit trail.
 		const askOutcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'ask', audited: true, reason: decision.reason + mark });
-		if (isWrite && !askOutcome.persisted) {
+		if (!askOutcome.persisted) {
 			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
 			return { kind: 'deny', reason: unavailable };
 		}

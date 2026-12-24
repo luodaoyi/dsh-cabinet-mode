@@ -29,6 +29,12 @@
  * 24. apply_patch parsing no file header → deny fail-closed
  * 25. mode=ask with an unwritable DSH_HOME → deny (the ask audit row must
  *     persist first; no unaudited approval round-trip)
+ * 26. indented header mixed with a legal one → deny naming the indented
+ *     out-of-scope path (host parser trims per line — dsh-fs-patch parse.ts)
+ * 27. a patch consisting only of an indented header → deny (extracted, out
+ *     of scope), never silently skipped
+ * 28. askTools non-write tool (bash) + unwritable DSH_HOME → deny (every
+ *     ask row must persist, not just write-class asks)
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -481,9 +487,64 @@ await check('25) mode=ask with an unwritable DSH_HOME → deny (ask audit must p
 	}
 });
 
+await check('26) indented header mixed with a legal one → deny naming the indented path', () => {
+	// The host parser trims every line before header recognition; a patch may
+	// smuggle an indented out-of-scope header past an untrimmed extractor.
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const input = [
+		'*** Begin Patch',
+		'*** Add File: cabinet-fork/ok.txt',
+		'+in',
+		'   *** Add File: elsewhere/indented-leak.txt',
+		'+smuggled',
+		'*** End Patch'
+	].join('\n');
+	const decision = guardDecide({ name: 'apply_patch', arguments: { input }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'indented out-of-scope header must be extracted and refused');
+	assert.match(decision.reason, /elsewhere\/indented-leak\.txt/);
+});
+
+await check('27) patch with only an indented header → deny (extracted, never skipped)', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const input = [
+		'*** Begin Patch',
+		'\t*** Add File: elsewhere/tab-leak.txt',
+		'+smuggled',
+		'*** End Patch'
+	].join('\n');
+	const decision = guardDecide({ name: 'apply_patch', arguments: { input }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'indented header is extracted and judged, not ignored');
+	assert.match(decision.reason, /elsewhere\/tab-leak\.txt/);
+});
+
+await check('28) askTools non-write tool + unwritable DSH_HOME → deny (every ask row persists)', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const blocker = path.join(os.tmpdir(), `cabinet-guard-block4-${Date.now()}`);
+	fs.writeFileSync(blocker, 'not a directory');
+	process.env.DSH_HOME = blocker;
+	try {
+		let approvalCalls = 0;
+		const bashAskPolicy = { mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: ['bash'] };
+		const { audit, listen } = mkListener(bashAskPolicy, {
+			ctx: { get: (key) => key === 'approval' ? { request: async () => { approvalCalls += 1; return 'allowed-once'; } } : mkCtx().get(key) }
+		});
+		// bash is not path-judged, but askTools promotes it to ask; the ask row
+		// must land first — an unpersistable row denies instead of asking.
+		const decision = await listen(makeExec('bash', { command: 'ls' }), next);
+		assert.equal(decision.kind, 'deny', 'non-write ask must fail closed when the audit sink cannot persist');
+		assert.match(decision.reason, /审计不可用，拒绝写入/);
+		assert.equal(approvalCalls, 0, 'no approval round-trip without an audit trail');
+		const last = audit.recent(1)[0];
+		assert.equal(last.decision, 'deny');
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(blocker, { force: true });
+	}
+});
+
 assert.equal(normalizeGuard(undefined), null);
 assert.equal(normalizeGuard({ mode: 'off' }), null);
 assert.equal(guardDecide(makeExec('read', {}), denyPolicy, workspace).audited, false);
 
-assert.equal(passed, 25);
-console.log(`test-guard: ${passed}/25 PASS`);
+assert.equal(passed, 28);
+console.log(`test-guard: ${passed}/28 PASS`);
