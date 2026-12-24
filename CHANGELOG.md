@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-24
+
 ### Changed
 - Add the gate-work division sentence 「门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。」 twice to the lead rules — once at the end of mechanical gate ① in 职责七 (anchored by the following 「②独立语义评审：」) and once in 首辅令制第 7 条 (anchored by 「②独立语义评审——」) — and add order-11 「轮次效率四法」: write the task card once with all known requirements, reuse the same subagent instead of respawning (≈34s cold start plus ≈22k first-request tokens saved), batch non-blocking P2/P3 suggestions into one round, and ④ lead personally handles ≤2-step punctuation/comment/metadata jobs 「不另起委派轮」 while any delivery touching code or release config 「仍按第 7 条走必要检查和非作者独立评审」 still follows order-7 gates and non-author independent review. Extend the `scripts/verify.mjs` slice-gain guard from the 11 needles released in 0.10.1 to 14 verbatim needles: the two per-copy 门禁分工 needles (each anchored on its own punctuation so deleting either copy alone fails) plus the whole 轮次效率四法 clause, guarded under a fixed count assertion `EXPECTED_SLICE_GAIN_COUNT = 14` so a needle addition or removal fails verification instead of silently drifting; deleting any of the 14 needles exits 1.
 
