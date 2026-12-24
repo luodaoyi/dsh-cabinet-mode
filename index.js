@@ -1077,25 +1077,31 @@ function guardTargetsOf(tool, args) {
  * `..` inside that tail steps back lexically too (the kernel would ENOENT
  * such a write, so it cannot escape).
  */
-function guardCanonical(absolute) {
+function guardCanonical(absolute, pathImpl = path) {
 	// `absolute` arrives un-folded from guardNormalize/guardPrefixHit — split
 	// it as-is; resolving here would re-introduce the pre-fold bypass.
-	let resolved = path.sep;
-	let pending = String(absolute).split(path.sep).filter((part) => part !== '');
+	// The root comes from path.parse (drive letter `C:\`, UNC `\\srv\share\`,
+	// posix `/`), never a hardcoded `path.sep` — a hardcoded root mangles
+	// win32 paths into `\C:\x`, which never realpaths (asura P3).
+	const raw = String(absolute);
+	const root = pathImpl.parse(raw).root;
+	let resolved = root;
+	let pending = raw.slice(root.length).split(pathImpl.sep).filter((part) => part !== '');
 	let missingTail = false;
 	let linkHops = 0;
+	const join = (base, name) => (base.endsWith(pathImpl.sep) ? base + name : base + pathImpl.sep + name);
 	while (pending.length > 0) {
 		const name = pending.shift();
 		if (name === '.' || name === '') continue;
 		if (name === '..') {
-			resolved = path.dirname(resolved);
+			resolved = pathImpl.dirname(resolved);
 			continue;
 		}
 		if (missingTail) {
-			resolved = resolved === path.sep ? path.sep + name : resolved + path.sep + name;
+			resolved = join(resolved, name);
 			continue;
 		}
-		const candidate = resolved === path.sep ? path.sep + name : resolved + path.sep + name;
+		const candidate = join(resolved, name);
 		try {
 			resolved = fs.realpathSync(candidate);
 			continue;
@@ -1105,8 +1111,8 @@ function guardCanonical(absolute) {
 				linkHops += 1;
 				if (linkHops > 40) return null;
 				const target = fs.readlinkSync(candidate);
-				if (path.isAbsolute(target)) resolved = path.sep;
-				pending.unshift(...target.split(path.sep).filter((part) => part !== '' && part !== '.'));
+				if (pathImpl.isAbsolute(target)) resolved = pathImpl.parse(target).root;
+				pending.unshift(...target.split(pathImpl.sep).filter((part) => part !== '' && part !== '.'));
 				continue;
 			}
 		} catch { /* unreadable / vanished — treat as a fresh tail */ }

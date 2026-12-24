@@ -54,6 +54,10 @@
  *     path, never the pre-folded lexical one → deny
  * 39. plain `..` without symlinks (`allowed/sub/../ok.txt`) still resolves
  *     to the in-scope file → allow
+ * 40. win32 root handling (path.parse root, injectable path module): drive
+ *     letter and UNC paths resolve with the correct root and never a
+ *     `\C:`-style mangled prefix — win32 resolution must not depend on the
+ *     host posix separator
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -62,7 +66,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
 	normalizeGuard, resolveCabinetField, cabinetConfigFile,
-	guardDecide, guardMemberOf, guardTrim,
+	guardDecide, guardMemberOf, guardTrim, guardCanonical,
 	createGuardAudit,
 	makeCabinetGuardListener
 } from '../index.js';
@@ -686,5 +690,21 @@ await check('39) plain `..` without symlinks still resolves in scope → allow',
 	assert.equal(decision.target, path.join(fs.realpathSync(allowedDir), 'ok.txt'));
 });
 
-assert.equal(passed, 39);
-console.log(`test-guard: ${passed}/39 PASS`);
+await check('40) win32 root: drive letter and UNC parse correctly, no \\C: prefix', () => {
+	const win = path.win32;
+	// Drive root: `..` steps back with win32 dirname after the components split
+	// on `\` — a hardcoded posix root would yield `\\C:\ws\x`.
+	const drive = guardCanonical('C:\\ws\\allowed\\..\\x', win);
+	assert.equal(drive, 'C:\\ws\\x', `drive root + dot-dot, got ${drive}`);
+	assert.ok(!String(drive).startsWith('\\C:'), 'no mangled \\C: prefix');
+	// Fresh-file tail keeps the win32 structure verbatim.
+	const fresh = guardCanonical('C:\\ws\\new\\file.txt', win);
+	assert.equal(fresh, 'C:\\ws\\new\\file.txt', `win32 fresh tail, got ${fresh}`);
+	// UNC root parses as its own root, not a bare separator.
+	const unc = guardCanonical('\\\\srv\\share\\dir\\..\\f.txt', win);
+	assert.equal(unc, '\\\\srv\\share\\f.txt', `UNC root + dot-dot, got ${unc}`);
+	assert.ok(!String(unc).startsWith('\\\\srv\\share\\\\'), 'no doubled separator after the share');
+});
+
+assert.equal(passed, 40);
+console.log(`test-guard: ${passed}/40 PASS`);
