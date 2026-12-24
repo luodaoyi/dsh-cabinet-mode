@@ -1039,9 +1039,12 @@ function guardCanonical(absolute) {
 	const start = path.resolve(absolute);
 	let existing = start;
 	const rest = [];
-	// 40 hops cap: symlink chains and symlink cycles (a→b→a) must terminate;
-	// on exhaustion fall back to the lexical path (fail-safe, never a loop).
-	for (let hops = 0; hops < 40; hops += 1) {
+	// The cap counts ONLY symlink jumps — parent walk-up steps are bounded by
+	// the path depth (each strips one component toward /, terminating at the
+	// root check) and must never consume the budget, or a deep path would
+	// exhaust it before reaching the link and skip canonicalization.
+	let linkHops = 0;
+	for (;;) {
 		try {
 			const real = fs.realpathSync(existing);
 			return rest.length === 0 ? real : path.join(real, ...rest.reverse());
@@ -1052,6 +1055,8 @@ function guardCanonical(absolute) {
 			// judged path is where the write would really land (asura MEDIUM #1).
 			try {
 				if (fs.lstatSync(existing).isSymbolicLink()) {
+					if (linkHops >= 40) return start;
+					linkHops += 1;
 					const target = fs.readlinkSync(existing);
 					existing = path.isAbsolute(target) ? target : path.resolve(path.dirname(existing), target);
 					continue;
@@ -1063,7 +1068,6 @@ function guardCanonical(absolute) {
 			existing = parent;
 		}
 	}
-	return start;
 }
 
 /** Resolve to a canonical absolute path; the nearest existing ancestor is realpathed. */

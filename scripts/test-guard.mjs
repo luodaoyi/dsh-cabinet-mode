@@ -46,6 +46,9 @@
  * 34. edit with multiple edits[].path all in scope → allow (MEDIUM #2)
  * 35. edits containing one out-of-scope path → deny naming that path
  * 36. edits with no parseable path → deny fail-closed
+ * 37. >40 non-existent path components below the dangling link → the
+ *     walk-up is NOT hop-capped, the link is still reached and resolved:
+ *     out-of-scope destination is denied (symlink budget counts links only)
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -640,5 +643,18 @@ await check('36) edits with no parseable path → deny fail-closed', () => {
 	assert.match(decision.reason, /无路径/);
 });
 
-assert.equal(passed, 36);
-console.log(`test-guard: ${passed}/36 PASS`);
+await check('37) deep path (>40 absent components) below a dangling link still resolves → deny', () => {
+	// A shared hop counter let the 45 walk-up steps exhaust the budget before
+	// the loop ever reached `escape`, returning the lexical in-scope path.
+	const escape = path.join(workspace, 'escape-deep');
+	try { fs.rmSync(escape, { force: true }); } catch { /* absent */ }
+	fs.symlinkSync(path.join(outside, 'nowhere-deep'), escape, 'dir');
+	const deepSuffix = Array.from({ length: 45 }, (_, i) => `d${i}`).join('/') + '/f.txt';
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['.'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: `escape-deep/${deepSuffix}` }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', `deep walk-up must still reach the link and refuse, got ${decision.kind}: ${decision.reason}`);
+	assert.ok(String(decision.target).startsWith(fs.realpathSync(outside)), `judged by link destination, got ${decision.target}`);
+});
+
+assert.equal(passed, 37);
+console.log(`test-guard: ${passed}/37 PASS`);
