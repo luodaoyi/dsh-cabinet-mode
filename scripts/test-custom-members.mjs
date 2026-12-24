@@ -168,7 +168,7 @@ if (hostAvailable) {
 	ctx.systemPrompt.variable('model', (c) => c.modelSelection?.model ?? c.agent?.options.model);
 	let preset = 'cabinet';
 	let member = { role: 'teammate', name: '教务司' };
-	const defaults = { provider: 'default', model: 'model' };
+	let defaults = { provider: 'default', model: 'model' };
 	ctx.provide('agentPresets', { composedPreset: () => preset });
 	ctx.provide('agentTeams', { tryMembership: () => member });
 	ctx.provide('agentDefaultModel', { currentSelection: () => defaults });
@@ -258,6 +258,33 @@ if (hostAvailable) {
 	cfg.members = [];
 	agent.dispatch.emit('agent/status', { status: 'running' });
 	assert.deepEqual(agent.model.current(), defaults, ok('unload restores the pre-override selection'));
+
+	// Prepared fromDefaults: a deployment default that only differs in effort
+	// (same route as the native selection, low vs high) is not an explicit
+	// request, so it must not overwrite the native high — and dropping the
+	// member model clears the ownership record instead of leaving it behind.
+	member = { role: 'teammate', name: '教务司' };
+	defaults = { provider: 'native', model: 'initial', reasoningEffort: 'low' };
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'native/initial', reasoningEffort: 'high' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial', reasoningEffort: 'high' }, ok('explicit member effort enters the selection'));
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial', reasoningEffort: 'high' }, ok('deployment default on the same route keeps the native high'));
+	assert.equal(routeMemory.has(agent.id), false, ok('dropping the member model clears the ownership record'));
+
+	// Put the harness back where the stranger check below expects it: native
+	// selection on the restored deployment default, no ownership record.
+	defaults = { provider: 'default', model: 'model' };
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'default/model' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), defaults, ok('override returns the agent to the deployment default'));
+	cfg.members = [];
+	member = { role: 'teammate', name: 'hanlin' };
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), defaults, ok('unload clears the record and keeps the deployment default'));
+	assert.equal(routeMemory.has(agent.id), false, ok('no ownership record survives the unload'));
+
 	off();
 	assert.equal(registrations.size, 0, 'off() releases every hook the cabinet attached');
 
