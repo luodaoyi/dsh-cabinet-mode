@@ -3122,6 +3122,54 @@ window.__ModuleLoader__.load({
 				: '');
 			return { next: read(selection && selection.next), last: read(selection && selection.lastUsed) };
 		}
+		/**
+		 * 0.3 名册解析（feature-detect）：CabinetPanel 的群聊名册与 CabinetPage 的
+		 * 设置页（memberFor -> selectionOf/projectionOf）共用这一份，否则设置页在
+		 * 0.3 下 memberFor 找不到成员，当前模型与上下文窗口全空（审计 MEDIUM）。
+		 * agentTeam 投影不再带 members（成员改由 subagentCatalog 投影另供，wire 条目
+		 * 字段 id/createdAt/mode/label/name；原始事件字段 childId 只在事件里，
+		 * 投影视图已改写为 id，两种形状都兼容）。旧路径（agentTeam.members）非空时
+		 * 优先级不变；两个投影都没有时保持空白会话行为（members 为空）。
+		 * `leadId` 是合成 lead 条目用的首辅会话 id。
+		 */
+		function cabinetRosterMembers(team, values, leadId) {
+			const legacy = Array.isArray(team?.members) ? team.members : null;
+			const hasLegacyTeammate = legacy !== null && legacy.some((member) => member !== null && typeof member === 'object'
+				&& member.role !== 'lead'
+				&& !(typeof member.id === 'string' && member.id === leadId));
+			if (hasLegacyTeammate) return legacy;
+			const catalog = values?.subagentCatalog;
+			if (!Array.isArray(catalog)) return legacy ?? [];
+			const mapped = [];
+			const seen = new Set();
+			const push = (member) => {
+				if (member === null || member === undefined || typeof member !== 'object') return;
+				const id = typeof member.id === 'string' ? member.id : '';
+				if (id === '' || seen.has(id)) return;
+				seen.add(id);
+				mapped.push(member);
+			};
+			if (legacy !== null) {
+				for (const member of legacy) push(member);
+			}
+			// 首辅排最前：catalog 只含子代，lead 需合成一条（与 chatMembers 的
+			// lead 兜底同一形状）。
+			const leadText = typeof leadId === 'string' && leadId !== '' ? leadId : '';
+			if (leadText !== '') push({ id: leadText, name: 'lead', role: 'lead', phase: 'active' });
+			for (const entry of catalog) {
+				if (entry === null || entry === undefined || typeof entry !== 'object') continue;
+				// 同一子代理在历史重放里可能以 id（投影视图）或 childId（原始事件）出现，
+				// 两种形状都要求非空；映射进 seen 后只保留一行（首见优先）。
+				const id = (typeof entry.id === 'string' && entry.id !== '') ? entry.id
+					: (typeof entry.childId === 'string' && entry.childId !== '' ? entry.childId : '');
+				if (id === '') continue;
+				const name = (typeof entry.name === 'string' && entry.name !== '') ? entry.name
+					: (typeof entry.label === 'string' ? entry.label : '');
+				if (name === '') continue;
+				push({ id, name, role: 'teammate', phase: 'active' });
+			}
+			return mapped.length > 0 ? mapped : (legacy ?? []);
+		}
 		/** Runtime member name -> bureau key, mirroring the host half's matching. */
 		function bureauOfName(name) { return bureauOf(name).key; }
 		/** Tolerant read of one settings namespace value; anything odd is ignored. */
@@ -5340,46 +5388,10 @@ return {
 			// childId 只在事件里，投影视图已改写为 id；两种形状都兼容）。旧路径
 			// （agentTeam.members）非空时优先级不变；两个投影都没有时保持空白会话
 			// 行为（members 为空）。
-			const members = (() => {
-				const legacy = Array.isArray(team?.members) ? team.members : null;
-				const hasLegacyTeammate = legacy !== null && legacy.some((member) => member !== null && typeof member === 'object'
-					&& member.role !== 'lead'
-					&& !(typeof member.id === 'string' && member.id === leadSessionId));
-				if (hasLegacyTeammate) return legacy;
-				const values = projections?.[leadSessionId]?.values
-					|| (leadSessionId !== sessionId ? projections?.[sessionId]?.values : undefined);
-				const catalog = values?.subagentCatalog;
-				if (!Array.isArray(catalog)) return legacy ?? [];
-				const mapped = [];
-				const seen = new Set();
-				const push = (member) => {
-					if (member === null || member === undefined || typeof member !== 'object') return;
-					const id = typeof member.id === 'string' ? member.id : '';
-					if (id === '' || seen.has(id)) return;
-					seen.add(id);
-					mapped.push(member);
-				};
-				if (legacy !== null) {
-					for (const member of legacy) push(member);
-				}
-				// 首辅按现有逻辑排最前：catalog 只含子代，lead 需合成一条
-				//（与下方 chatMembers 的 lead 兜底同一形状）。
-				const leadId = typeof leadSessionId === 'string' && leadSessionId !== '' ? leadSessionId : '';
-				if (leadId !== '') push({ id: leadId, name: 'lead', role: 'lead', phase: 'active' });
-				for (const entry of catalog) {
-					if (entry === null || entry === undefined || typeof entry !== 'object') continue;
-					// 同一子代理在历史重放里可能以 id（投影视图）或 childId（原始事件）出现，
-					// 两种形状都要求非空；映射进 seen 后只保留一行（首见优先）。
-					const id = (typeof entry.id === 'string' && entry.id !== '') ? entry.id
-						: (typeof entry.childId === 'string' && entry.childId !== '' ? entry.childId : '');
-					if (id === '') continue;
-					const name = (typeof entry.name === 'string' && entry.name !== '') ? entry.name
-						: (typeof entry.label === 'string' ? entry.label : '');
-					if (name === '') continue;
-					push({ id, name, role: 'teammate', phase: 'active' });
-				}
-				return mapped.length > 0 ? mapped : (legacy ?? []);
-			})();
+			// 0.3 名册解析与设置页共用 cabinetRosterMembers（见上）。
+			const members = cabinetRosterMembers(team,
+				projections?.[leadSessionId]?.values || (leadSessionId !== sessionId ? projections?.[sessionId]?.values : undefined),
+				leadSessionId);
 			// Lead-first roster order for the group chat view: the lead card sits
 			// on top in the org chart, so its messages lead the merged stream.
 			const orderedMembers = (() => {
@@ -7563,7 +7575,17 @@ return {
 			const projections = list !== null && typeof list === 'object' && list.projectionsBySession !== null && typeof list.projectionsBySession === 'object' ? list.projectionsBySession : {};
 			const teamValues = projections[selected] && typeof projections[selected] === 'object' ? projections[selected].values : undefined;
 			const team = teamValues !== undefined && teamValues !== null ? teamValues.agentTeam : undefined;
-			const members = team !== undefined && team !== null && Array.isArray(team.members) ? team.members : [];
+			// 0.3：设置页的 memberFor 走同一份名册解析（subagentCatalog 回退）。
+			// 否则 lead 会话 agentTeam.members 缺/空时拿不到成员 id，selectionOf/
+			// projectionOf（当前模型、上下文窗口）在模态里全空（审计 MEDIUM）。
+			// lead 身份与面板同口径：子会话取 parentSessionId，否则取当前选中会话。
+			const selectedRow = list !== null && typeof list === 'object' && list.byId !== null && typeof list.byId === 'object'
+				&& list.byId[selected] !== null && typeof list.byId[selected] === 'object' ? list.byId[selected] : null;
+			const leadId = selectedRow !== null && typeof selectedRow.parentSessionId === 'string' && selectedRow.parentSessionId !== '' ? selectedRow.parentSessionId : selected;
+			const rosterValues = projections[leadId] !== undefined && projections[leadId] !== null && typeof projections[leadId] === 'object' && projections[leadId].values
+				? projections[leadId].values
+				: (leadId !== selected ? teamValues : undefined);
+			const members = cabinetRosterMembers(team, rosterValues, leadId);
 			const memberFor = (key) => members.find((member) => member !== null && typeof member === 'object' && (member.key === key || member.name === key || (key === 'lead' && member.role === 'lead')));
 			// Current pick per member card, read from the modelSelection projection of
 			// that member's own session — never from the catalog default.

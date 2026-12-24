@@ -3874,6 +3874,54 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
   assert.equal(picked.find((node) => node.props?.['data-cabinet-page-session'] !== undefined).props.value, 's-new', 'a manual pick is remembered in session-local state');
   persistentRefs = null;
 
+  // ---- 设置页成员解析：0.3 形状走 subagentCatalog，0.2 形状不回退（审计 MEDIUM）----
+  const openSettingsFor = async (listFixture, memberKey) => {
+    persistentRefs = { cursor: 0, slots: [] };
+    resetHookCursor();
+    const fixtureProps = { useSessions: (select) => select(listFixture), useSessionStatus: (select) => select(new Map()), t: (key) => client.zh[key] || key };
+    let tree = elements(client.CabinetPage(fixtureProps));
+    const entry = tree.find((node) => node.props?.['data-cabinet-conversation-settings'] !== undefined);
+    assert.ok(entry, 'the fixture page carries its settings entry');
+    entry.props.onClick();
+    resetHookCursor();
+    tree = elements(client.CabinetPage(fixtureProps));
+    const row = tree.find((node) => node.props?.['data-cabinet-member-edit'] === memberKey);
+    assert.ok(row, 'the ' + memberKey + ' row resolves from the roster');
+    row.props.onClick();
+    resetHookCursor();
+    tree = elements(client.CabinetPage(fixtureProps));
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === memberKey), 'the ' + memberKey + ' modal opens');
+    const current = tree.find((node) => node.props?.['data-cabinet-model-current'] === memberKey);
+    const window_ = tree.find((node) => node.props?.['data-cabinet-context-window'] === memberKey);
+    persistentRefs = null;
+    // The harness createElement keeps children on the node, not in props.
+    const textOf = (node) => node === undefined ? '' : (node.children ?? []).map((child) => String(child)).join('');
+    return { current: textOf(current), window: textOf(window_) };
+  };
+  // 0.3 shape: agentTeam.members empty + subagentCatalog carries the member.
+  const list03 = {
+    ids: ['s-03'],
+    byId: { 's-03': { title: '0.3 首辅会话', updatedAt: ageOf(60) } },
+    projectionsBySession: {
+      's-03': { values: { agentTeam: { members: [], tasks: [] }, subagentCatalog: [{ id: 'm-hanlin', name: 'hanlin' }] } },
+      'm-hanlin': { values: { modelSelection: { next: { provider: 'p', model: 'edu' } }, contextPressure: { contextWindow: 123456 } } },
+    },
+  };
+  const out03 = await openSettingsFor(list03, 'hanlin');
+  assert.ok(out03.current.includes('p/edu'), '0.3: selectionOf resolves the catalog member id, got "' + out03.current + '"');
+  assert.ok(out03.window !== '' && out03.window !== (client.zh['member.context.unknown'] || ''), '0.3: projectionOf resolves the catalog member id, got "' + out03.window + '"');
+  // 0.2 shape: legacy agentTeam.members still resolve, no fallback needed.
+  const list02 = {
+    ids: ['s-l'],
+    byId: { 's-l': { title: '0.2 会话', updatedAt: ageOf(55) } },
+    projectionsBySession: {
+      's-l': { values: { agentTeam: { members: [{ name: 'lead', role: 'lead', id: 's-l' }, { name: 'works', role: 'teammate', id: 'm-works' }], tasks: [] } } },
+      'm-works': { values: { modelSelection: { next: { provider: 'native', model: 'default' } } } },
+    },
+  };
+  const out02 = await openSettingsFor(list02, 'works');
+  assert.ok(out02.current.includes('native/default'), '0.2: legacy member ids still resolve, got "' + out02.current + '"');
+
   // 第七批 B/C：成员消息全部可见 + 气泡配色与间距。
   {
     const tt = (key) => client.zh[key] || key;
