@@ -999,8 +999,12 @@ function guardTargetsOf(tool, args) {
 	if (typeof args.path === 'string') return [args.path];
 	if (typeof args.filePath === 'string') return [args.filePath];
 	if (Array.isArray(args.edits)) {
-		const withPath = args.edits.find((edit) => edit !== null && typeof edit === 'object' && typeof edit.path === 'string');
-		if (withPath !== undefined) return [withPath.path];
+		// EVERY edit path must be judged — returning only the first let a
+		// later out-of-scope path ride along unchecked (asura MEDIUM #2).
+		const paths = args.edits
+			.filter((edit) => edit !== null && typeof edit === 'object' && typeof edit.path === 'string' && edit.path !== '')
+			.map((edit) => edit.path);
+		return [...new Set(paths)];
 	}
 	// DSH 0.3 apply_patch carries the whole patch as `{input}`; extract every
 	// file header line (Add/Update/Delete/Move) — a patch may touch many files.
@@ -1032,19 +1036,34 @@ function guardTargetsOf(tool, args) {
  * both symlinked prefixes and symlinked targets judged by their real location.
  */
 function guardCanonical(absolute) {
-	let existing = absolute;
+	const start = path.resolve(absolute);
+	let existing = start;
 	const rest = [];
-	for (;;) {
+	// 40 hops cap: symlink chains and symlink cycles (a→b→a) must terminate;
+	// on exhaustion fall back to the lexical path (fail-safe, never a loop).
+	for (let hops = 0; hops < 40; hops += 1) {
 		try {
 			const real = fs.realpathSync(existing);
 			return rest.length === 0 ? real : path.join(real, ...rest.reverse());
 		} catch {
+			// A dangling symlink (or one whose target subtree is missing) is
+			// not "nonexistent" — lstat sees the link itself, readlink gives
+			// its destination; keep resolving from the destination so the
+			// judged path is where the write would really land (asura MEDIUM #1).
+			try {
+				if (fs.lstatSync(existing).isSymbolicLink()) {
+					const target = fs.readlinkSync(existing);
+					existing = path.isAbsolute(target) ? target : path.resolve(path.dirname(existing), target);
+					continue;
+				}
+			} catch { /* not a link / unreadable — fall through to walk-up */ }
 			const parent = path.dirname(existing);
-			if (parent === existing) return absolute;
+			if (parent === existing) return start;
 			rest.push(path.basename(existing));
 			existing = parent;
 		}
 	}
+	return start;
 }
 
 /** Resolve to a canonical absolute path; the nearest existing ancestor is realpathed. */

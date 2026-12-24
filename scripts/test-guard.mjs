@@ -39,6 +39,13 @@
  *     out-of-scope path (host trim uses /\p{White_Space}/, JS trim does not
  *     strip NEL — the guard must match the host parser)
  * 30. patch with only a U+0085-indented header → deny (extracted, judged)
+ * 31. dangling symlink inside the prefix pointing OUTSIDE (target absent)
+ *     → deny (asura MEDIUM #1: lstat/readlink resolve the link destination)
+ * 32. dangling symlink whose destination is INSIDE an allowed prefix → allow
+ * 33. symlink cycle → the decision terminates (40-hop cap, no hang)
+ * 34. edit with multiple edits[].path all in scope → allow (MEDIUM #2)
+ * 35. edits containing one out-of-scope path → deny naming that path
+ * 36. edits with no parseable path → deny fail-closed
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -575,5 +582,63 @@ await check('30) patch with only a U+0085-indented header → deny (extracted, j
 	assert.equal(guardTrim('\u0085/tmp/x\u0085'), '/tmp/x');
 });
 
-assert.equal(passed, 30);
-console.log(`test-guard: ${passed}/30 PASS`);
+await check('31) dangling symlink inside prefix pointing OUTSIDE → deny (asura MEDIUM #1)', () => {
+	// workspace/escape → outside/nowhere-here (absent): realpath fails on the
+	// whole target; the link itself must be read and judged by destination.
+	const escape = path.join(workspace, 'escape');
+	try { fs.rmSync(escape, { force: true }); } catch { /* absent */ }
+	fs.symlinkSync(path.join(outside, 'nowhere-here'), escape, 'dir');
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['.'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: 'escape/x.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', `dangling escape link must be denied, got ${decision.kind}: ${decision.reason}`);
+	assert.ok(String(decision.target).startsWith(fs.realpathSync(outside)), `judged by link destination, got ${decision.target}`);
+});
+
+await check('32) dangling symlink whose destination is inside an allowed prefix → allow', () => {
+	const ghostLink = path.join(workspace, 'ghost');
+	try { fs.rmSync(ghostLink, { force: true }); } catch { /* absent */ }
+	fs.symlinkSync(path.join(workspace, 'ghost-target'), ghostLink, 'dir');
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['ghost-target'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: 'ghost/x.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'allow', `dangling link into scope stays allowed, got ${decision.kind}: ${decision.reason}`);
+	assert.ok(String(decision.target).startsWith(fs.realpathSync(workspace) + path.sep + 'ghost-target'), `resolved to the destination, got ${decision.target}`);
+});
+
+await check('33) symlink cycle → decision terminates (40-hop cap, no hang)', () => {
+	const a = path.join(workspace, 'loop-a');
+	const b = path.join(workspace, 'loop-b');
+	try { fs.rmSync(a, { force: true }); } catch { /* absent */ }
+	try { fs.rmSync(b, { force: true }); } catch { /* absent */ }
+	fs.symlinkSync('loop-b', a, 'dir');
+	fs.symlinkSync('loop-a', b, 'dir');
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['.'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: 'loop-a/x.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.ok(['allow', 'deny', 'ask'].includes(decision.kind), `must return a decision instead of hanging, got: ${String(decision.kind)}`);
+});
+
+await check('34) edit with multiple edits[].path all in scope → allow (asura MEDIUM #2)', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const exec = { name: 'edit', arguments: { edits: [{ path: 'cabinet-fork/a.txt' }, { path: 'cabinet-fork/b.txt' }] }, agent: { id: 'gongbu-shangshu' } };
+	const decision = guardDecide(exec, policy, workspace);
+	assert.equal(decision.kind, 'allow', decision.reason);
+	assert.ok(Array.isArray(decision.target) && decision.target.length === 2, `both paths recorded, got ${JSON.stringify(decision.target)}`);
+});
+
+await check('35) edits containing one out-of-scope path → deny naming that path', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const exec = { name: 'edit', arguments: { edits: [{ path: 'cabinet-fork/ok.txt' }, { path: 'elsewhere/evil.txt' }] }, agent: { id: 'gongbu-shangshu' } };
+	const decision = guardDecide(exec, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'the second edit path must be judged, not skipped');
+	assert.match(decision.reason, /elsewhere\/evil\.txt/);
+});
+
+await check('36) edits with no parseable path → deny fail-closed', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const exec = { name: 'edit', arguments: { edits: [{ replace: 'no path here' }, null] }, agent: { id: 'gongbu-shangshu' } };
+	const decision = guardDecide(exec, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'no path means no judgment basis — refuse');
+	assert.match(decision.reason, /无路径/);
+});
+
+assert.equal(passed, 36);
+console.log(`test-guard: ${passed}/36 PASS`);
