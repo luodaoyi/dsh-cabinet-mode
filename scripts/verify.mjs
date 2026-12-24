@@ -461,6 +461,7 @@ if (existsSync(PATCH_PATH)) {
   // larger task / must-be-serial task / parallel write-exclusive tasks); those four
   // are rule-text reasoning only, with no automated assertion here.
   // The key sentences below are guarded verbatim; add new ones here.
+  const EXPECTED_SLICE_GAIN_COUNT = 12;
   const sliceGainSentences = [
     '派活前先算切片收益：收益＝各片并行省下的墙钟 −（每路冷启动约34s＋首请求约22k tokens＋任务书编制＋回报汇总）。',
     '能切成≥2个写入互斥且每片≥2步的片才并行派，且同一条 assistant message 一次性全发；',
@@ -473,9 +474,11 @@ if (existsSync(PATCH_PATH)) {
     '拆完只有 1 片、只有 1 名接收者或只能串行的，不拆：整件事一次交一名对应阁臣；≤2 步小活按第 3 条可由首辅亲办，>2 步确需首辅亲办须按第 3 条先获用户同意',
     '或每片盖不过固定开销的，同样不拆：整件事一次交一名对应阁臣；>2 步确需首辅亲办仍须按第 3 条先获用户同意',
     '任务少首辅亲办，任务多才切片：切片以二分为默认起点，不分衙门——执行（工部）、调研（翰林院编修）、评审（大理寺卿／左都御史）都先对半分（调研按主题分半、评审按对象分半、执行按写入范围分半），由首辅汇总整理；任务够多可自然三分、四分，写入范围仍须互斥，有依赖的环节仍串行',
+    '一份最终交付物内的独立子件（如同一张模拟卷的选择题、判断题、编程题）可各成一片：各片各写自己的独立文件或片段（写入范围互斥），全部完成后由指定片或首辅合并成整件；这种「分路产出＋末段合并」不算同一文件多路并行写。',
   ];
+  if (sliceGainSentences.length !== EXPECTED_SLICE_GAIN_COUNT) bad('slice-gain needle count', `expected ${EXPECTED_SLICE_GAIN_COUNT} verbatim needles, array holds ${sliceGainSentences.length}`);
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${sliceGainSentences.length} needles: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, slice granularity / >=2 distinct recipients, one-slice/serial routing, bisection-default split) — NOT a semantic check of the whole passage and NOT a guard over every sentence in the paragraph`);
+  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${sliceGainSentences.length} needles: gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, slice granularity / >=2 distinct recipients, one-slice/serial routing, bisection-default split, independent sub-parts of one deliverable written separately then merged) — NOT a semantic check of the whole passage and NOT a guard over every sentence in the paragraph`);
   else bad('slice-gain dispatch rule needle', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim needle(s) — deleting any guarded clause must fail (substring guard only: no whole-paragraph semantics, no routing-scenario assertions)`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');

@@ -4,6 +4,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Allow the lead to slice one deliverable into its independent sub-parts (独立子件), e.g. a mock exam's multiple-choice, true/false and coding sections (「一张模拟卷的选择题、判断题、编程题」): each sub-part becomes its own slice writing its own independent file or fragment (write scopes mutually exclusive), and after every slice finishes, a designated slice or the lead merges them into the whole deliverable — 「分路产出＋末段合并」 does not count as multi-lane parallel writes to one file. The no-slice clause now reads 「同一文件多段且不能按独立子件各写独立文件或片段」 so an un-splittable single file still is not split. Extend the matching `scripts/verify.mjs` guard from 11 to 12 verbatim needles (new needle: the full independent-sub-parts sentence; `EXPECTED_SLICE_GAIN_COUNT = 12` with an array-length assertion); deleting the new clause or the needle, or resetting the constant to 11, fails verification. Existing 11 needles and all slice-granularity rules are unchanged.
+
 ## [0.10.1] - 2026-12-23
 
 ### Changed
