@@ -489,18 +489,19 @@ if (existsSync(PATCH_PATH)) {
     '不得以不适用冒充通过；门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。②独立语义评审：',
     '不得以不适用冒充通过；门禁分工：作者全量自跑并贴全证据；复评只抽查（删句负例至少 2 组、核对作者证据，不重跑全量单测与装机）；终核跑一次全量——每轮省约 15 分钟。②独立语义评审——',
     '轮次效率四法：①任务书一次写全——开工前把已知要求（外部复审意见、仓库惯例、PR 元数据、门禁清单）全部灌入任务书，砍返工轮；②复用子代理——同衙多轮续用同一子代理（send_message 续聊），不重复 spawn，省冷启动约 34s＋首请求约 22k tokens；③建议攒批——非阻断建议（P2/P3 类）攒一轮一起修，不一轮一推一评；④小活亲办——≤2 步的句号、注释、元数据类按第 3 条首辅亲办，不另起委派轮；涉及代码或发布配置的交付仍按第 7 条走必要检查和非作者独立评审。',
+    '一份最终交付物内的独立子件（如同一张模拟卷的选择题、判断题、编程题；每件≥2 步、可独立验收、各有写入互斥的独立文件）可各成一片：各片各写各自的独立文件，全部完成后由指定片或首辅按第 3 条合并成整件（首辅仅 ≤2 步时亲办，>2 步按第 3 条委派或先获用户同意；合并为末段依赖步骤，不计入「同一接收者不得领多片」的片数）；这种「分路产出＋末段合并」不算同一文件多路并行写。',
   ];
   // Fixed-count guard: the ok/bad messages below both read this constant, so
   // the expected count exists in exactly one place. Deleting any needle from the
   // array used to leave the substring guard green (the guard only checks that
   // the *remaining* needles are present); this assertion turns that silent
   // downgrade into a hard failure.
-  const EXPECTED_SLICE_GAIN_COUNT = 14;
+  const EXPECTED_SLICE_GAIN_COUNT = 15;
   if (sliceGainSentences.length !== EXPECTED_SLICE_GAIN_COUNT) {
     bad('slice-gain needle count', `expected ${EXPECTED_SLICE_GAIN_COUNT} needles, actual ${sliceGainSentences.length} — a needle was added or removed; the guard must not silently drift`);
   }
   const sliceGainMissing = sliceGainSentences.filter((needle) => !patchText.includes(needle));
-  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${EXPECTED_SLICE_GAIN_COUNT} needles (actual ${sliceGainSentences.length}): gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, slice granularity / >=2 distinct recipients, one-slice/serial routing, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios`);
+  if (sliceGainMissing.length === 0) ok(`slice-gain dispatch rules (verbatim substring guard, ${EXPECTED_SLICE_GAIN_COUNT} needles (actual ${sliceGainSentences.length}): gain formula, parallel-only dispatch condition, write-mutual-exclusion, <=2-step direct-execution boundary, slice granularity / >=2 distinct recipients, one-slice/serial routing, bisection-default split, gate-work division 门禁分工 asserted twice — one needle per copy, anchored 「②独立语义评审：」 in 职责七 and 「②独立语义评审——」 in 首辅令制第 7 条, so deleting either copy alone fails — and round-efficiency four methods 轮次效率四法, and independent sub-parts of one deliverable written separately then merged) — NOT a semantic check of the whole passage and NOT an assertion of the four routing scenarios`);
   else bad('slice-gain dispatch rule sentence', `missing ${sliceGainMissing.length} of ${sliceGainSentences.length} verbatim sentence(s) — a deleted sentence must fail (substring guard only: no whole-paragraph semantics, no four-scenario assertions; expected ${sliceGainSentences.length} sentences)`);
 
   if (patchText.includes('{{')) bad('persona uses no {{...}} template variables');
