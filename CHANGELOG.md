@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Rework the cabinet settings page from five tabs into a single member list plus one modal per member (Esc, backdrop, close and cancel all route through one `closeEditor()` that discards the in-progress draft first), and extend the member contract to 20 rows with custom keys, per-member `reasoningEffort` and per-custom-member avatars. The model catalog now reads `remote.models.catalog()` (DSH 0.3.0-rc.2) and falls back to `remote.session.modelCatalog()` on older hosts.
+
+### Fixed
+- Keep the native effort on an unchanged route when the route only fell back to the deployment default (`attachMemberModel` legacy and prepared paths): a default of `low` no longer overwrites a native `high` — only an explicit per-member effort may. This is the CI failure in `scripts/test-model-selection.cjs` on DSH 0.2.1-rc.5.
+- Persist a custom member's uploaded avatar: `editor.upload` now writes `entry.avatar` as well as the top-level avatar field, so the image survives Save.
+- Always render the effort picker, including when the selected model publishes no efforts: a residual `reasoningEffort` stays visible as an option and can be cleared to follow the model default (Save then omits the field).
+- Ignore Esc while no member modal is open (the document listener reads the live key through a ref).
+
+### Tests
+- Drive the four modal close entries through the rendered component in `scripts/test-model-picker.mjs`, add a residual-effort clear case, replace the always-true hook-count assertion in `scripts/test-custom-members.mjs` with a registration spy that must reach zero after `off()`, and pin the deployment-default effort fallback in `scripts/test-model-routing.mjs`.
+
 ## [0.10.2] - 2026-12-24
 
 ### Changed

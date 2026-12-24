@@ -78,6 +78,26 @@ for(const action of ['cancel','reset','close','newer']) {
   assert.equal(f.writes.length,0);
 }
 console.log('PASS async upload lifecycle: cancel, reset, unmount and newer choice reject stale decode results');
+// Audit (MEDIUM): a custom member's uploaded image must land in `entry.avatar`.
+// membersPayload reads the draft, so writing only `state.avatars` dropped the
+// picture on Save — the live config then stored an empty avatar.
+{
+  const af=form({members:[
+    {key:'lead',name:'',prompt:'',mode:'',model:''},
+    {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+  ]});
+  const ae=client.createMemberEditor(af,()=>{});const aclose=ae.connect();
+  assert.equal(ae.add('scout-7'),true,'a custom row joins the draft');
+  const uploading=ae.upload('scout-7',{type:'image/png',size:100});
+  pending.shift()(bitmap());await uploading;
+  assert.equal(ae.state.draft['scout-7'].avatar,client.AVATARS.works,'the upload lands in the custom entry avatar');
+  assert.equal(ae.state.avatars['scout-7'],client.AVATARS.works,'the preview field is updated too');
+  ae.update('scout-7',{name:'斥候'});
+  assert.equal(await ae.save(),true,'saving the custom member keeps the image');
+  assert.equal(af.getSnapshot().value.members.find(x=>x.key==='scout-7').avatar,client.AVATARS.works,'membersPayload carries the custom avatar');
+  aclose();
+}
+console.log('PASS custom-member upload: the decoded image reaches entry.avatar and survives Save');
 
 // ---- per-member model selection: schema clamp, waterfall injection, catalog ----
 // Schema validation, four samples: valid route, missing slash, wrong type, over-long.

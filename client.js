@@ -6828,7 +6828,15 @@ return {
       const result = await normalizeAvatarFile(file);
       if (!editable() || epoch !== generation || uploads[key] !== token) return;
       state.errors = { ...state.errors, [key]: result.error || '' };
-      if (!result.error) { state.avatars = { ...state.avatars, [key]: result.url }; changed(); } else emit();
+      if (!result.error) {
+        state.avatars = { ...state.avatars, [key]: result.url };
+        // Custom members carry their image in `entry.avatar` (membersPayload
+        // only reads the draft), so an upload that writes just `state.avatars`
+        // would be dropped on Save. Built-in rows read the top-level field; the
+        // draft write is harmless there and keeps one code path.
+        if (key in state.draft) state.draft = { ...state.draft, [key]: { ...state.draft[key], avatar: result.url } };
+        changed();
+      } else emit();
     },
     reset(key) {
       if (!editable()) return;
@@ -7869,6 +7877,11 @@ return {
             // The six built-ins and every custom member share one modal; the list
             // itself is read-only. Session-local, never persisted.
             const [editingKey, setEditingKey] = React.useState('');
+            // Esc must act only while a modal is open; the document listener is
+            // bound once, so it reads the live key through a ref instead of the
+            // first render's stale ''.
+            const editingRef = React.useRef('');
+            editingRef.current = editingKey;
             const editorRef = React.useRef(null);
             if (!editorRef.current) editorRef.current = createMemberEditor(memberWriter, () => redraw(n => n + 1));
             const editor = editorRef.current;
@@ -7886,7 +7899,9 @@ return {
             // no leak, and the modal state itself stays a plain useState.
             React.useEffect(() => {
               if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return undefined;
-              const onKey = (event) => { if (event && event.key === 'Escape') closeEditor(); };
+              // Only while a modal is open: the ref is written on every render,
+              // so a bare Esc in the list view never calls editor.cancel().
+              const onKey = (event) => { if (event && event.key === 'Escape' && editingRef.current !== '') closeEditor(); };
               document.addEventListener('keydown', onKey);
               return () => document.removeEventListener('keydown', onKey);
             }, []);
@@ -8073,14 +8088,22 @@ return {
 						]),
 						h('div', { key: 'ef', style: { marginBottom: 8 } }, [
 							h('label', { key: 'el', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.effort')),
-							effortEntries.length > 0 ? h('select', {
-								key: 'ei', 'data-cabinet-effort-select': key, value: entry.reasoningEffort,
-								style: { ...CABINET_SELECT_STYLE, width: '100%', fontSize: 13, padding: '6px 8px', borderRadius: 6 },
-								onChange: (event) => update(key, { reasoningEffort: event && event.target ? event.target.value : '' })
-							}, [
-								h('option', { key: '', value: '', style: CABINET_OPTION_STYLE }, t('member.effort.default')),
-								...effortEntries.map((item) => h('option', { key: item.id, value: item.id, style: CABINET_OPTION_STYLE }, typeof item.name === 'string' && item.name !== '' ? item.name : item.id))
-							]) : h('div', { key: 'eh', 'data-cabinet-effort-hint': '1', style: { fontSize: 11, color: INK3 } }, t('member.effort.none'))
+							// Always a select, even when the selected model publishes no
+							// efforts: a residual `reasoningEffort` from config must stay
+							// visible and clearable, so the option list carries the stored
+							// value as well and picking 「默认」 ('') clears it on save.
+							(function () {
+								const residual = typeof entry.reasoningEffort === 'string' && entry.reasoningEffort !== '' && !effortEntries.some((item) => item.id === entry.reasoningEffort) ? entry.reasoningEffort : '';
+								return h('select', {
+									key: 'ei', 'data-cabinet-effort-select': key, value: residual !== '' ? residual : (effortEntries.some((item) => item.id === entry.reasoningEffort) ? entry.reasoningEffort : ''),
+									style: { ...CABINET_SELECT_STYLE, width: '100%', fontSize: 13, padding: '6px 8px', borderRadius: 6 },
+									onChange: (event) => update(key, { reasoningEffort: event && event.target ? event.target.value : '' })
+								}, [
+									h('option', { key: '', value: '', style: CABINET_OPTION_STYLE }, t('member.effort.default')),
+									...effortEntries.map((item) => h('option', { key: item.id, value: item.id, style: CABINET_OPTION_STYLE }, typeof item.name === 'string' && item.name !== '' ? item.name : item.id)),
+									...(residual !== '' ? [h('option', { key: residual, value: residual, style: CABINET_OPTION_STYLE }, residual)] : [])
+								]);
+							}())
 						]),
 						h('div', { key: 'cf', style: { marginBottom: 8 } }, [
 							h('label', { key: 'cl', style: { display: 'block', fontSize: 11, color: INK2, marginBottom: 2 } }, t('member.context')),

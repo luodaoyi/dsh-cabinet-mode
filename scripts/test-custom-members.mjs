@@ -197,7 +197,25 @@ if (hostAvailable) {
 
 	const cfg = { members: [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'high' }] };
 	const routeMemory = new Map();
+	// Audit (LOW): the old check here was `length >= 0`, which is always true.
+	// Track every hook `on()` returns while this attach runs, so the dispose
+	// below has to prove it released all of them.
+	const registrations = new Set();
+	let tracking = false;
+	for (const target of [ctx, agent.ctx]) {
+		const originalOn = target.on.bind(target);
+		target.on = (...args) => {
+			const offHook = originalOn(...args);
+			if (!tracking) return offHook;
+			const wrapper = () => { registrations.delete(wrapper); return offHook(); };
+			registrations.add(wrapper);
+			return wrapper;
+		};
+	}
+	tracking = true;
 	const off = attachMemberModel(ctx, cfg, agent, new Map(), routeMemory, sessionApi);
+	tracking = false;
+	assert.ok(registrations.size > 0, 'the cabinet attach registers at least one hook');
 
 	async function step(expected) {
 		Loop.prototype.setPhase.call(agent, { kind: 'idle' });
@@ -241,7 +259,7 @@ if (hostAvailable) {
 	agent.dispatch.emit('agent/status', { status: 'running' });
 	assert.deepEqual(agent.model.current(), defaults, ok('unload restores the pre-override selection'));
 	off();
-	assert.equal(Object.keys(ctx.listeners?.() ?? {}).length >= 0, true);
+	assert.equal(registrations.size, 0, 'off() releases every hook the cabinet attached');
 
 	// A stranger never gets a member route.
 	member = { role: 'teammate', name: 'stranger' };

@@ -14,7 +14,11 @@ const form={getSnapshot:()=>({status:'ready',writable:true,value,revision}),subs
 let response={ok:true,value:{groups:[]}},calls=0;
 const remote={session:{modelCatalog:async()=>{calls++;return response;}}};
 const source=readFileSync(new URL('../client.js',import.meta.url),'utf8');
-vm.runInNewContext(source.replace('return { inject, apply };','return { CabinetMemberSettings, zh, en, setup(form,remote,models) { memberWriter=form; memberRemote=remote; memberModelsRemote=models===undefined?null:models; } };'),{window:{__ModuleLoader__:{load:({factory})=>client=factory(()=>React)}}});
+// A document stub so the modal's Esc listener can bind and be driven here;
+// the keydown handlers are the only registration this stub records.
+const keyHandlers=new Set();
+const documentStub={addEventListener:(name,fn)=>{if(name==='keydown')keyHandlers.add(fn);},removeEventListener:(name,fn)=>{keyHandlers.delete(fn);},querySelectorAll:()=>[],querySelector:()=>null};
+vm.runInNewContext(source.replace('return { inject, apply };','return { CabinetMemberSettings, zh, en, setup(form,remote,models) { memberWriter=form; memberRemote=remote; memberModelsRemote=models===undefined?null:models; } };'),{window:{__ModuleLoader__:{load:({factory})=>client=factory(()=>React)}},document:documentStub});
 // rc.2 shape: the catalog lives on remote.models.catalog(); the legacy
 // session.modelCatalog path stays exercised by the fallback case below.
 const modelsRemote={catalog:async()=>{calls++;return response;}};
@@ -44,7 +48,11 @@ const reopen=()=>{if(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']==
 {
   // With a model whose reasoning block publishes efforts the picker appears;
   // with the empty catalog it degrades to the explicit hint row instead.
-  assert.ok(nodes(tree).some(n=>n.props['data-cabinet-effort-hint']!==undefined),'the modal degrades the effort picker to a hint when no model is selected');
+  // The picker is always mounted, even with no published efforts: a stored
+  // effort must stay visible and clearable (audit: residual effort).
+  const idleEffort=nodes(tree).find(n=>n.props['data-cabinet-effort-select']!==undefined);
+  assert.ok(idleEffort,'the modal always exposes the effort picker, published efforts or not');
+  assert.deepEqual(nodes(idleEffort).filter(n=>n.type==='option').map(n=>n.props.value),[''],'no published efforts means only the follow-model-default row');
   const contextRow=nodes(tree).find(n=>n.props['data-cabinet-context-window']!==undefined);
   assert.ok(contextRow,'the modal exposes a context window row');
   assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-del']!==undefined),'a built-in member row offers no delete entry');
@@ -62,10 +70,11 @@ const effortSelect=nodes(tree).find(n=>n.props['data-cabinet-effort-select']==='
 assert.ok(nodes(effortSelect).some(n=>n.type==='option'&&n.props.value==='high'),'the picker lists the published efforts');
 assert.ok(nodes(effortSelect).some(n=>n.type==='option'&&n.props.value===''),'the picker keeps a follow-model-default row');
 pickers(tree)[0].props.onChange({target:{value:'local/model+variant'}});tree=await settle();
-const afterSwitch=nodes(tree).find(n=>n.props['data-cabinet-effort-hint']!==undefined);
-assert.ok(afterSwitch,'switching to a model without a reasoning block returns the hint row');
+const afterSwitch=nodes(tree).find(n=>n.props['data-cabinet-effort-select']==='lead');
+assert.ok(afterSwitch,'switching to a model without a reasoning block keeps the effort picker mounted');
+assert.deepEqual(nodes(afterSwitch).filter(n=>n.type==='option').map(n=>n.props.value),[''],'the previous model\'s efforts leave the picker, leaving only the default row');
 await refresh({ok:true,value:{groups:[{id:'local',models:[{id:'model+variant'}]}]}});
-assert.ok(nodes(tree).some(n=>n.props['data-cabinet-effort-hint']!==undefined),'a model without a reasoning block keeps the effort hint');
+assert.ok(nodes(tree).some(n=>n.props['data-cabinet-effort-select']==='lead'),'a model without a reasoning block still exposes the clearable effort picker');
 await refresh({ok:false,error:{message:'offline'}});assert.ok(pickers(tree).every(n=>n.type==='input'));// The offline refresh is expected: the picker keeps the last *stored* value,
 // which the effort block above moved off `old/kept` onto `local/model+variant`.
 assert.equal(pickers(tree)[0].props.value,'local/model+variant');
@@ -93,5 +102,44 @@ assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']!==undefined)
 assert.equal(value.members[0].model,'manual/model+id','closing the modal never saves the abandoned edit');
 reopen();
 assert.equal(pickers(tree)[0].props.value,'manual/model+id','reopening after close shows the stored route, not the abandoned draft');
+// Source needle: deleting the open-modal guard turns this red (the behavioural
+// assertions below cannot observe cancel() on an already-closed modal).
+assert.match(source,/editingRef\.current !== ''/,'the Esc handler only acts while a member modal is open');
+// Audit (LOW, c): Esc must act only while a modal is open — the listener is
+// bound once and reads the live key through a ref.
+reopen();
+for(const fn of [...keyHandlers])fn({key:'Escape'});tree=await settle();
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']!==undefined),'Esc with no modal open changes nothing');
+assert.ok(keyHandlers.size>0,'the keydown listener survives a no-op Esc (still bound, still one)');
+// Audit (d): the other three close entries, driven through the real component.
+const storedModel=()=>value.members[0].model;
+const openAndDirty=async()=>{reopen();pickers(tree)[0].props.onChange({target:{value:'evil/abandoned-'+(openAndDirty.n=(openAndDirty.n||0)+1)}});tree=await settle();};
+await openAndDirty();
+const backdrop=nodes(tree).find(n=>n.props['data-cabinet-member-modal']!==undefined);
+assert.ok(backdrop,'the modal renders a backdrop');
+backdrop.props.onClick({target:backdrop,currentTarget:backdrop});tree=await settle();
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']!==undefined),'the backdrop click closes the modal');
+reopen();assert.equal(pickers(tree)[0].props.value,storedModel(),'the backdrop close discards the draft');
+await openAndDirty();
+nodes(tree).find(n=>n.type==='button'&&n.props.key==='cancel').props.onClick();tree=await settle();
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']!==undefined),'the cancel button closes the modal');
+reopen();assert.equal(pickers(tree)[0].props.value,storedModel(),'the cancel button discards the draft');
+await openAndDirty();
+assert.ok(keyHandlers.size>0,'Esc is bound while the modal is open');
+for(const fn of [...keyHandlers])fn({key:'Escape'});tree=await settle();
+assert.ok(!nodes(tree).some(n=>n.props['data-cabinet-member-modal']!==undefined),'Esc closes the open modal');
+reopen();assert.equal(pickers(tree)[0].props.value,storedModel(),'Esc discards the draft');
+// Audit (b): a stored effort with a catalog that publishes none stays visible
+// and clearable, and clearing it makes Save omit reasoningEffort entirely.
+await form.mutate([{op:'set',path:['members'],value:[{key:'lead',model:'manual/model+id',reasoningEffort:'high'}]}],revision);
+tree=await settle();
+const residualSelect=nodes(tree).find(n=>n.props['data-cabinet-effort-select']==='lead');
+assert.ok(residualSelect,'the effort picker is mounted while the catalog publishes no efforts');
+assert.equal(residualSelect.props.value,'high','the residual effort is displayed, not silently dropped');
+assert.ok(nodes(residualSelect).some(n=>n.type==='option'&&n.props.value==='high'),'the residual value is an option the user can leave or clear');
+residualSelect.props.onChange({target:{value:''}});tree=await settle();
+await nodes(tree).find(n=>n.type==='button'&&n.props.key==='save').props.onClick();tree=await settle();
+assert.equal(value.members[0].reasoningEffort,undefined,'clearing the residual effort makes Save omit reasoningEffort');
+assert.equal(value.members[0].model,'manual/model+id','the model survives the effort-only Save');
 for(const hook of hooks)hook?.cleanup?.();
 console.log('PASS model picker render: loading hint, empty/failure fallback, refresh, retained choices, manual Save and Chinese/English error translation');

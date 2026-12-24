@@ -501,12 +501,18 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 		disposeNotice?.();
 		disposeNotice = installNotice();
 		const key = keyFor();
-		const route = key === undefined ? undefined : memberModel(config, key) ?? (key === 'lead' ? undefined : memberModel(config, 'lead')) ?? defaultRoute();
+		// `configured` is only ever a per-member (or lead-fallback) route. A route
+		// that falls back to `defaultRoute()` is the deployment default, not an
+		// explicit request, and must not stamp its default effort over the native
+		// selection when both sit on the same route (CI: default low vs native
+		// high on official/native).
+		const configured = key === undefined ? undefined : memberModel(config, key) ?? (key === 'lead' ? undefined : memberModel(config, 'lead'));
+		const route = key === undefined ? undefined : configured ?? defaultRoute();
 		const signal = context?.signal;
 		// AgentLoop serializes steps within one turn. Reject ambiguous concurrent
 		// assemblies on that signal instead of sending a mismatched model/prompt.
 		if (signal && turns.get(signal)?.pending) throw new Error('Cabinet: overlapping prompt assembly for one turn');
-		const state = { key, route, pending: true };
+		const state = { key, route, explicit: configured !== undefined, pending: true };
 		if (signal) turns.set(signal, state);
 		try {
 			const assembled = await next();
@@ -517,7 +523,11 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 			if (key !== undefined && !state.route) throw new Error('Cabinet: no default model available to clear the member override');
 			state.pending = false;
 			if (signal) controlledSignal = state.route ? signal : undefined;
-			return state.route ? { ...assembled, variables: { ...assembled.variables, provider: state.route.provider, model: state.route.model, ...(state.route.reasoningEffort === undefined ? {} : { reasoningEffort: state.route.reasoningEffort }) } } : assembled;
+			// Same principle as the request hook below: only an explicit member
+			// route may stamp an effort onto an unchanged route; a deployment
+			// default effort belongs to its own route, not to the native one.
+			const stampEffort = !!state.route && state.route.reasoningEffort !== undefined && (state.explicit || !sameRoute(state.route, assembled.variables));
+			return state.route ? { ...assembled, variables: { ...assembled.variables, provider: state.route.provider, model: state.route.model, ...(stampEffort ? { reasoningEffort: state.route.reasoningEffort } : {}) } } : assembled;
 		} catch (error) { if (signal && turns.get(signal) === state) turns.delete(signal); throw error; }
 	}, { prepend: true });
 	const disposeRequest = agent.ctx.on('agent/request', async (payload, next) => {
@@ -546,10 +556,14 @@ function attachMemberModel(ctx, config, agent, attached, routeMemory = new Map()
 		// its own adapter default rather than another model's effort identifier.
 		// A configured effort always wins on an unchanged route, because it is an
 		// explicit per-member request rather than a side effect of the model that
-		// happened to be selected before. A changed route still takes the whole
+		// happened to be selected before. A route that only fell back to the
+		// deployment default is not a request: on an unchanged route it must
+		// return `resolved` untouched, so the native effort (e.g. high) survives
+		// a deployment default of low. A changed route still takes the whole
 		// member route (which carries its own effort) — never a partial merge.
 		if (sameRoute(state.route, resolved)) {
-			return state.route.reasoningEffort === undefined ? resolved : { ...resolved, reasoningEffort: state.route.reasoningEffort };
+			if (!state.explicit || state.route.reasoningEffort === undefined) return resolved;
+			return { ...resolved, reasoningEffort: state.route.reasoningEffort };
 		}
 		const { reasoningEffort: _oldEffort, ...rest } = resolved;
 		return { ...rest, ...state.route };
@@ -1076,8 +1090,12 @@ function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, se
 		if (!desired?.provider || !desired?.model) throw new Error('Cabinet: no model available to restore native selection');
 		// Same route: keep the native effort unless the member explicitly asks for
 		// one, because an explicit per-member effort is a request, not a side
-		// effect of whichever model happened to be selected before.
-		const selection = (override || key !== undefined) && sameRoute(desired, current) && desired.reasoningEffort === undefined ? current : {
+		// effect of whichever model happened to be selected before. A route that
+		// only fell back to the deployment default is not a request either: on an
+		// unchanged route it returns `current` untouched, so a default of low
+		// never overwrites the native high (CI: official model APIs 0.2.1-rc.5).
+		const fromDefaults = !override && key !== undefined;
+		const selection = (override || key !== undefined) && sameRoute(desired, current) && (desired.reasoningEffort === undefined || fromDefaults) ? current : {
 			provider: desired.provider, model: desired.model,
 			...(desired.reasoningEffort === undefined ? {} : { reasoningEffort: desired.reasoningEffort })
 		};
