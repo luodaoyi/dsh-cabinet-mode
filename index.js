@@ -173,6 +173,9 @@ const Config = z.object({
 	avatarDali: z.any().default('').volatile(),
 	avatarYushi: z.any().default('').volatile(),
 	associationMode: z.any().default(false).volatile(),
+	// Runtime write guard: { mode: 'off'|'ask'|'deny', scopes: [{name, write:[prefix]}], askTools: [tool] }.
+	// Kept as z.any() like the other fields; normalizeGuard() validates at use time.
+	guard: z.any().default({}),
 	// Experience distill: { enabled, endpoint, minTurns, maxRecords }.
 	// Kept as z.any() like the other fields; normalizeDistill() validates at use time.
 	distill: z.any().default({})
@@ -955,6 +958,386 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 	return dispose;
 }
 
+// ── Runtime cabinet guard: write-scope enforcement, audit ring, ask gate ──
+// Default off (normalizeGuard returns null). Enforced in `tools/pre-execute`
+// (DSH 0.3 waterfall, shared-DQyaYz78.js:1461): the listener returns
+// `{kind:'deny', reason}` to refuse and `{kind:'ask', reason}` for the shared
+// pipeline's serviceAsk → approval.request (missing approval support degrades
+// to deny host-side, so this listener never calls approval itself — no double
+// prompt), and audits every decision to a 200-entry ring plus a best-effort
+// JSONL append under the profile home's logs/cabinet-audit.jsonl (append
+// failures never affect the call; the home env var is read on the pinned line).
+
+const GUARD_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch']);
+const GUARD_AUDIT_RING_MAX = 200;
+
+/** Validate raw config into a guard policy, or null when enforcement is off. */
+function normalizeGuard(raw) {
+	if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+	const mode = raw.mode === 'ask' || raw.mode === 'deny' ? raw.mode : 'off';
+	if (mode === 'off') return null;
+	const scopes = Array.isArray(raw.scopes) ? raw.scopes.map((entry) => {
+		if (entry === null || typeof entry !== 'object') return null;
+		const name = typeof entry.name === 'string' ? entry.name : '';
+		const write = Array.isArray(entry.write) ? entry.write.filter((prefix) => typeof prefix === 'string' && prefix !== '') : [];
+		return name !== '' && write.length > 0 ? { name, write } : null;
+	}).filter((entry) => entry !== null) : [];
+	const askTools = Array.isArray(raw.askTools) ? raw.askTools.filter((tool) => typeof tool === 'string' && tool !== '') : [];
+	return { mode, scopes, askTools };
+}
+
+/**
+ * DSH 0.3 caller identity for scope matching: Agent has no `.name`, so read
+ * the subagent-tree name (`namesOf(agent).self` — lead / path name / session
+ * id; throws when the caller has no active runtime owner) and fall back to
+ * the agent id, then 'unknown'.
+ */
+function guardMemberOf(ctx, exec) {
+	try {
+		const names = ctx?.get?.('subagents')?.namesOf?.(exec?.agent);
+		if (names !== undefined && names !== null && typeof names.self === 'string' && names.self !== '') return names.self;
+	} catch { /* no runtime owner / service absent */ }
+	const id = exec?.agent?.id;
+	return typeof id === 'string' && id !== '' ? id : 'unknown';
+}
+
+/** `gongbu-shangshu*` prefix glob, otherwise exact member-name match. */
+function guardMatchName(member, pattern) {
+	if (pattern.endsWith('*')) return member.startsWith(pattern.slice(0, -1));
+	return member === pattern;
+}
+
+/**
+ * Unicode-White_Space trim, host-identical (dsh-fs-patch parse.ts): strips
+ * every codepoint matched by /\p{White_Space}/u at both ends — unlike
+ * String.trim(), which does not remove U+0085 NEL. Used for patch header
+ * lines and extracted paths so the guard and the host parser agree on what
+ * counts as a header.
+ */
+function guardTrim(value) {
+	return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+}
+
+/** Pull the write target(s) from a write/edit/apply_patch invocation. */
+function guardTargetsOf(tool, args) {
+	if (!GUARD_WRITE_TOOLS.has(tool)) return [];
+	if (args === null || typeof args !== 'object') return [];
+	if (typeof args.file_path === 'string') return [args.file_path];
+	if (typeof args.path === 'string') return [args.path];
+	if (typeof args.filePath === 'string') return [args.filePath];
+	if (Array.isArray(args.edits)) {
+		// EVERY edit path must be judged — returning only the first let a
+		// later out-of-scope path ride along unchecked (asura MEDIUM #2).
+		const paths = args.edits
+			.filter((edit) => edit !== null && typeof edit === 'object' && typeof edit.path === 'string' && edit.path !== '')
+			.map((edit) => edit.path);
+		return [...new Set(paths)];
+	}
+	// DSH 0.3 apply_patch carries the whole patch as `{input}`; extract every
+	// file header line (Add/Update/Delete/Move) — a patch may touch many files.
+	// Trimming uses the host's Unicode White_Space class (dsh-fs-patch
+	// parse.ts WHITE_SPACE = /\p{White_Space}/u — also strips U+0085 NEL,
+	// which JS String.trim does NOT), so an indented header, whatever the
+	// indent codepoint, must still be extracted — over-extraction fails
+	// closed, skipping would let an indented out-of-scope path slip through.
+	if (tool === 'apply_patch' && typeof args.input === 'string') {
+		const paths = [];
+		for (const line of args.input.split(/\r?\n/)) {
+			const trimmed = guardTrim(line);
+			const match = /^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$/.exec(trimmed);
+			if (match !== null) {
+				const p = guardTrim(match[1] ?? match[2] ?? '');
+				if (p !== '' && !paths.includes(p)) paths.push(p);
+			}
+		}
+		return paths;
+	}
+	return [];
+}
+
+/**
+ * Canonical form for prefix judgment: realpath the nearest EXISTING ancestor
+ * and re-append the not-yet-existing suffix. A plain realpathSync fallback to
+ * the lexical path let a symlinked ancestor (e.g. /var/run → /run) with a
+ * missing last segment slip past a scope prefix; resolving the ancestor keeps
+ * both symlinked prefixes and symlinked targets judged by their real location.
+ */
+/**
+ * Component-by-component canonical resolution — returns the real path or
+ * null when the path cannot be resolved (symlink budget exhausted), so the
+ * caller fails closed instead of falling back to a lexical path that could
+ * sit inside a scope prefix while the kernel writes elsewhere.
+ *
+ * `..` is NEVER folded before symlink expansion (asura MEDIUM): each name is
+ * resolved left-to-right against the already-real prefix, a symlink is
+ * expanded by splicing its target's components in front of the remaining
+ * ones (absolute targets restart from /), and only then does `..` step back
+ * over the REAL path — matching the kernel's own walk. A not-yet-existing
+ * tail (fresh file) is appended lexically once nothing exists to resolve;
+ * `..` inside that tail steps back lexically too (the kernel would ENOENT
+ * such a write, so it cannot escape).
+ */
+function guardCanonical(absolute, pathImpl = path) {
+	// `absolute` arrives un-folded from guardNormalize/guardPrefixHit — split
+	// it as-is; resolving here would re-introduce the pre-fold bypass.
+	// The root comes from path.parse (drive letter `C:\`, UNC `\\srv\share\`,
+	// posix `/`), never a hardcoded `path.sep` — a hardcoded root mangles
+	// win32 paths into `\C:\x`, which never realpaths (asura P3).
+	const raw = String(absolute);
+	const root = pathImpl.parse(raw).root;
+	let resolved = root;
+	let pending = raw.slice(root.length).split(pathImpl.sep).filter((part) => part !== '');
+	let missingTail = false;
+	let linkHops = 0;
+	const join = (base, name) => (base.endsWith(pathImpl.sep) ? base + name : base + pathImpl.sep + name);
+	while (pending.length > 0) {
+		const name = pending.shift();
+		if (name === '.' || name === '') continue;
+		if (name === '..') {
+			resolved = pathImpl.dirname(resolved);
+			continue;
+		}
+		if (missingTail) {
+			resolved = join(resolved, name);
+			continue;
+		}
+		const candidate = join(resolved, name);
+		try {
+			resolved = fs.realpathSync(candidate);
+			continue;
+		} catch { /* missing or a link — inspect below */ }
+		try {
+			if (fs.lstatSync(candidate).isSymbolicLink()) {
+				linkHops += 1;
+				if (linkHops > 40) return null;
+				const target = fs.readlinkSync(candidate);
+				if (pathImpl.isAbsolute(target)) resolved = pathImpl.parse(target).root;
+				pending.unshift(...target.split(pathImpl.sep).filter((part) => part !== '' && part !== '.'));
+				continue;
+			}
+		} catch { /* unreadable / vanished — treat as a fresh tail */ }
+		// Nothing exists at this component: append the rest lexically (new file).
+		resolved = candidate;
+		missingTail = true;
+	}
+	return resolved;
+}
+
+/**
+ * Canonical absolute path for judgment, or null when unresolvable — the
+ * caller treats null as out-of-scope (deny/ask), never as "lexical pass".
+ */
+function guardNormalize(target, workspace) {
+	// String-join, never path.resolve/path.join: both pre-fold `..` BEFORE the
+	// symlink is expanded, which is exactly the bypass (asura MEDIUM).
+	const absolute = path.isAbsolute(target) ? target : workspace + path.sep + target;
+	return guardCanonical(absolute);
+}
+
+/** Strip every trailing path separator except the root itself. */
+function stripTrailingSeps(p) {
+	let out = String(p);
+	while (out.length > 1 && out.endsWith(path.sep)) out = out.slice(0, -1);
+	return out;
+}
+
+/**
+ * Path-prefix hit: equal to the prefix or inside it. Trailing separators are
+ * stripped on BOTH sides, so `/tmp/out` and `/tmp/out/` are equivalent in any
+ * combination, while `/tmp/outside` never matches the `/tmp/out` prefix.
+ */
+function guardPrefixHit(target, prefixes, workspace) {
+	const hit = stripTrailingSeps(target);
+	for (const prefix of prefixes) {
+		// Same no-pre-fold rule as targets: join by string, let guardCanonical
+		// resolve component by component.
+		const absolute = path.isAbsolute(prefix) ? prefix : workspace + path.sep + prefix;
+		// Same component rule as targets: a symlinked prefix resolves to its
+		// real location; an unresolvable prefix (null) can contain nothing —
+		// fail closed by never matching it.
+		const canonicalPrefix = guardCanonical(absolute);
+		if (canonicalPrefix === null) continue;
+		const trimmed = stripTrailingSeps(canonicalPrefix);
+		if (hit === trimmed) return true;
+		if (trimmed === path.sep ? hit.startsWith(path.sep) : hit.startsWith(trimmed + path.sep)) return true;
+	}
+	return false;
+}
+
+/**
+ * Pure decision for one execution: allow / deny / ask with a human reason.
+ * `member` comes from guardMemberOf (0.3 namesOf chain); omitting it keeps
+ * the agent-id fallback for direct unit calls. `audited:false` marks calls
+ * policy did not path-judge (bash and other read-only tools) — recorded as
+ * 未审计, never falsely refused.
+ */
+function guardDecide(exec, guard, workspace, member) {
+	const tool = typeof exec?.name === 'string' ? exec.name : '';
+	const resolvedMember = typeof member === 'string' && member !== '' ? member
+		: typeof exec?.agent?.id === 'string' && exec.agent.id !== '' ? exec.agent.id : 'unknown';
+	const base = { member: resolvedMember, tool, target: undefined, audited: true };
+	if (guard === null) return { ...base, kind: 'allow', audited: false, reason: 'guard off' };
+	if (guard.askTools.includes(tool)) {
+		return { ...base, kind: 'ask', reason: `cabinet-guard: 工具「${tool}」需要审批（成员 ${resolvedMember}）` };
+	}
+	if (!GUARD_WRITE_TOOLS.has(tool)) {
+		return { ...base, kind: 'allow', audited: false, reason: '未审计（不做路径判定）' };
+	}
+	const rawTargets = guardTargetsOf(tool, exec?.arguments);
+	// Fail-closed: an apply_patch whose headers yield no path is not judged —
+	// refuse it instead of guessing (reason names the missing parse).
+	if (tool === 'apply_patch' && rawTargets.length === 0) {
+		return { ...base, kind: 'deny', target: undefined, reason: `cabinet-guard: 成员「${resolvedMember}」的 apply_patch 解析不到任何文件路径（fail-closed 拒绝）` };
+	}
+	const judged = rawTargets.map((raw) => ({ raw, norm: guardNormalize(raw, workspace) }));
+	const own = guard.scopes.filter((scope) => guardMatchName(resolvedMember, scope.name));
+	const allowList = guard.scopes.map((scope) => `${scope.name} → ${scope.write.join(', ')}`).join('；') || '(未配置)';
+	const inside = (entry) => entry.norm !== null && entry.norm !== '' && own.some((scope) => guardPrefixHit(entry.norm, scope.write, workspace));
+	const outside = judged.filter((entry) => !inside(entry));
+	const targetField = judged.length > 1 ? judged.map((entry) => entry.norm) : (judged[0]?.norm ?? '');
+	if (judged.length > 0 && outside.length === 0) {
+		return { ...base, kind: 'allow', target: targetField, reason: `写入范围内：${rawTargets.join('、')}` };
+	}
+	const badList = outside.length > 0 ? outside.map((entry) => entry.norm === null ? `${entry.raw}（路径无法解析）` : entry.raw).join('、') : '(无路径)';
+	const miss = `目标「${badList}」不在允许写入范围；允许范围：${allowList}`;
+	if (guard.mode === 'ask') {
+		return { ...base, kind: 'ask', target: targetField, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 越界，${miss}` };
+	}
+	return { ...base, kind: 'deny', target: targetField, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 被拒，${miss}` };
+}
+
+/** 200-entry ring + best-effort JSONL append; append failure never throws out. */
+function createGuardAudit() {
+	const ring = [];
+	// Fail-closed sink: once an append fails the audit is marked unavailable and
+	// write-class tools are refused (mode≠off) instead of passing unaudited.
+	// The home env var appears only on this line — verify whitelists exactly it.
+	let available = true;
+	const auditFile = () => path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'logs', 'cabinet-audit.jsonl');
+	const append = (record) => {
+		if (!available) return false;
+		try {
+			const file = auditFile();
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.appendFileSync(file, JSON.stringify(record) + '\n');
+			return true;
+		} catch {
+			available = false;
+			return false;
+		}
+	};
+	return {
+		get available() { return available; },
+		auditFile,
+		push(entry) {
+			const record = { time: new Date().toISOString(), ...entry };
+			ring.push(record);
+			if (ring.length > GUARD_AUDIT_RING_MAX) ring.splice(0, ring.length - GUARD_AUDIT_RING_MAX);
+			return { record, persisted: append(record) };
+		},
+		recent(limit) {
+			const want = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), ring.length) : ring.length;
+			return ring.slice(ring.length - want);
+		}
+	};
+}
+
+/**
+ * Resolve the workspace this exec should be judged against, in host order:
+ * 1. the official 0.3 resolution — `ctx.workingDirectory.ensure(agent, signal)`
+ *    (dsh-tool-fs/src/session-cwd.ts sessionResolveOptions);
+ * 2. the Session creation header cwd (`agent.session.header.cwd`,
+ *    dsh-session/src/session.ts);
+ * 3. the legacy multi-candidate chain (session meta cwd, exec/agent
+ *    workspace, args.cwd) kept as a last resort.
+ * Returns undefined only when every source is absent; then the listener falls
+ * back to the service cwd and tags the audit rows
+ * `workspace=process-cwd-fallback`.
+ */
+async function resolveExecWorkspace(ctx, exec) {
+	if (exec === null || typeof exec !== 'object') return undefined;
+	const agent = exec.agent !== null && typeof exec.agent === 'object' ? exec.agent : undefined;
+	try {
+		const wd = ctx?.get?.('workingDirectory');
+		if (wd !== undefined && wd !== null && typeof wd.ensure === 'function' && agent !== undefined) {
+			const cwd = await wd.ensure(agent, exec.signal);
+			if (typeof cwd === 'string' && cwd !== '') return cwd;
+		}
+	} catch { /* service absent / agent without owner — fall through */ }
+	const header = agent !== undefined && agent.session !== null && typeof agent.session === 'object' ? agent.session.header : undefined;
+	if (header !== undefined && header !== null && typeof header.cwd === 'string' && header.cwd !== '') return header.cwd;
+	const session = (agent !== undefined && agent.session !== null && typeof agent.session === 'object' ? agent.session : undefined)
+		?? (exec.session !== null && typeof exec.session === 'object' ? exec.session : undefined);
+	const args = exec.arguments !== null && typeof exec.arguments === 'object' ? exec.arguments : undefined;
+	const candidates = [
+		session !== undefined && session.meta !== null && typeof session.meta === 'object' ? session.meta.cwd : undefined,
+		session !== undefined ? session.cwd : undefined,
+		agent !== undefined && agent.meta !== null && typeof agent.meta === 'object' ? agent.meta.cwd : undefined,
+		exec.workspace,
+		agent !== undefined ? agent.workspace : undefined,
+		args !== undefined ? args.cwd : undefined
+	];
+	for (const candidate of candidates) {
+		if (typeof candidate === 'string' && candidate !== '') return candidate;
+	}
+	return undefined;
+}
+
+/**
+ * Build the `tools/pre-execute` listener. Reads config live through readField
+ * so a volatile `guard` edit applies without remount; falls back to the
+ * startup-resolved guard config when the live row is empty. Registered with
+ * {prepend:true} so policy runs before other pre-execute listeners.
+ */
+function makeCabinetGuardListener({ ctx, config, audit, workspace, fallback }) {
+	return async (exec, next) => {
+		const live = readField(config, 'guard');
+		const guard = normalizeGuard(isNonEmptyObject(live) ? live : fallback);
+		if (guard === null) return next();
+		// P0-a: judge paths against the session workspace carried on the exec;
+		// only when the host attaches none do we fall back to the service cwd,
+		// and then every audit row of this call carries the marker.
+		const sessionWorkspace = await resolveExecWorkspace(ctx, exec);
+		const mark = sessionWorkspace === undefined ? ' workspace=process-cwd-fallback' : '';
+		const ws = sessionWorkspace ?? (typeof workspace === 'function' ? workspace() : workspace);
+		const member = guardMemberOf(ctx, exec);
+		const decision = guardDecide(exec, guard, ws, member);
+		const isWrite = GUARD_WRITE_TOOLS.has(decision.tool);
+		const unavailable = `cabinet-guard: 审计不可用，拒绝写入（成员 ${decision.member} 的 ${decision.tool}，目标 ${decision.target ?? '(无路径)'}）`;
+		// Fail-closed: an unauditable write is refused even before path judgment.
+		if (isWrite && !audit.available) {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
+			return { kind: 'deny', reason: unavailable };
+		}
+		if (decision.kind === 'allow') {
+			const outcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'allow', audited: decision.audited, reason: decision.reason + mark });
+			// The very append that just failed flips the sink: refuse the write.
+			if (isWrite && !outcome.persisted) {
+				audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
+				return { kind: 'deny', reason: unavailable };
+			}
+			return next();
+		}
+		if (decision.kind === 'deny') {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: decision.reason + mark });
+			return { kind: 'deny', reason: decision.reason };
+		}
+		// ask: hand the decision to the shared pipeline (serviceAsk →
+		// approval.request). Audit records 'ask' only — the approval outcome
+		// belongs to the host pipeline and is never claimed here. The append
+		// itself must land first for EVERY ask (write tools and askTools alike
+		// — e.g. an askTools-configured bash): an 'ask' row that cannot be
+		// persisted is refused, otherwise the approval round-trip would run
+		// with no audit trail.
+		const askOutcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'ask', audited: true, reason: decision.reason + mark });
+		if (!askOutcome.persisted) {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
+			return { kind: 'deny', reason: unavailable };
+		}
+		return { kind: 'ask', reason: decision.reason };
+	};
+}
+
 /** Host plugin entry. */
 function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, sessionApi) {
 	let active = true;
@@ -1069,6 +1452,23 @@ const inject = ['systemPrompt', 'loader', 'sessionProjections'];
 
 /** Register the runtime member block as a prompt section. */
 async function apply(ctx, config) {
+	// Guard config fallback chain (P0): profile patches cannot reach this row,
+	// so guard resolves once at startup through config -> env -> file -> off.
+	// Failures degrade to off with one warn; the effective source is logged once.
+	const guardFallback = resolveCabinetField({ config, field: 'guard', envName: 'CABINET_GUARD', env: process.env });
+	if (guardFallback.warning !== undefined) { try { ctx.logger?.warn?.(guardFallback.warning); } catch { /* logger unavailable */ } }
+	// One stdout line, only when something is actually configured (ctx.logger
+	// never reaches stdout and carries no marker string).
+	if (guardFallback.source !== 'off') {
+		try { console.log(`cabinet: config source guard=${guardFallback.source}`); } catch { /* console unavailable */ }
+	}
+	// Runtime write guard + audit ring, exposed for the panel as `cabinet-audit`.
+	const guardAudit = createGuardAudit();
+	try { ctx.set('cabinet-audit', { recent: (limit) => guardAudit.recent(limit) }); } catch { /* service registry unavailable */ }
+	ctx.effect(() => {
+		const off = ctx.on('tools/pre-execute', makeCabinetGuardListener({ ctx, config, audit: guardAudit, workspace: () => process.cwd(), fallback: guardFallback.raw }), { prepend: true });
+		return () => { try { off?.(); } catch { /* already disposed */ } };
+	}, 'cabinet: write guard');
 	// Distill config fallback chain (P0): profile patches cannot reach this row,
 	// so distill resolves once at startup through config -> env -> file -> off.
 	// Failures degrade to off with one warn; the effective source is logged once.
@@ -1133,4 +1533,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMemberOf, guardMatchName, guardTargetsOf, guardCanonical, guardTrim, guardDecide, createGuardAudit, makeCabinetGuardListener, resolveExecWorkspace, stripTrailingSeps, guardPrefixHit, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
