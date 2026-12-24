@@ -120,7 +120,7 @@ jobs:
           elif [[ "$DSH_TEST_VERSION" == "0.3.0-rc.2" ]]; then
             node scripts/test-model-prepared-rc2.mjs
             node scripts/test-prompt-assembly.cjs
-            # The custom-member host half (108 cases) needs DSH_MODULE_ROOT,
+            # The custom-member host half (114 cases) needs DSH_MODULE_ROOT,
             # which this step already has; without this line it only ever ran
             # as an explicit SKIP in the verify unit job.
             node scripts/test-custom-members.mjs
