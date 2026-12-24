@@ -980,24 +980,59 @@ function guardMatchName(member, pattern) {
 	return member === pattern;
 }
 
-/** Pull the write target from a write/edit/apply_patch invocation. */
-function guardTargetOf(tool, args) {
-	if (!GUARD_WRITE_TOOLS.has(tool)) return undefined;
-	if (args === null || typeof args !== 'object') return '';
-	if (typeof args.file_path === 'string') return args.file_path;
-	if (typeof args.path === 'string') return args.path;
-	if (typeof args.filePath === 'string') return args.filePath;
+/** Pull the write target(s) from a write/edit/apply_patch invocation. */
+function guardTargetsOf(tool, args) {
+	if (!GUARD_WRITE_TOOLS.has(tool)) return [];
+	if (args === null || typeof args !== 'object') return [];
+	if (typeof args.file_path === 'string') return [args.file_path];
+	if (typeof args.path === 'string') return [args.path];
+	if (typeof args.filePath === 'string') return [args.filePath];
 	if (Array.isArray(args.edits)) {
 		const withPath = args.edits.find((edit) => edit !== null && typeof edit === 'object' && typeof edit.path === 'string');
-		if (withPath !== undefined) return withPath.path;
+		if (withPath !== undefined) return [withPath.path];
 	}
-	return '';
+	// DSH 0.3 apply_patch carries the whole patch as `{input}`; extract every
+	// file header line (Add/Update/Delete/Move) — a patch may touch many files.
+	if (tool === 'apply_patch' && typeof args.input === 'string') {
+		const paths = [];
+		for (const line of args.input.split(/\r?\n/)) {
+			const match = /^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$/.exec(line);
+			if (match !== null) {
+				const p = (match[1] ?? match[2] ?? '').trim();
+				if (p !== '' && !paths.includes(p)) paths.push(p);
+			}
+		}
+		return paths;
+	}
+	return [];
 }
 
-/** Resolve to an absolute real path; unresolvable paths stay absolute (new files). */
+/**
+ * Canonical form for prefix judgment: realpath the nearest EXISTING ancestor
+ * and re-append the not-yet-existing suffix. A plain realpathSync fallback to
+ * the lexical path let a symlinked ancestor (e.g. /var/run → /run) with a
+ * missing last segment slip past a scope prefix; resolving the ancestor keeps
+ * both symlinked prefixes and symlinked targets judged by their real location.
+ */
+function guardCanonical(absolute) {
+	let existing = absolute;
+	const rest = [];
+	for (;;) {
+		try {
+			const real = fs.realpathSync(existing);
+			return rest.length === 0 ? real : path.join(real, ...rest.reverse());
+		} catch {
+			const parent = path.dirname(existing);
+			if (parent === existing) return absolute;
+			rest.push(path.basename(existing));
+			existing = parent;
+		}
+	}
+}
+
+/** Resolve to a canonical absolute path; the nearest existing ancestor is realpathed. */
 function guardNormalize(target, workspace) {
-	const absolute = path.isAbsolute(target) ? path.resolve(target) : path.resolve(workspace, target);
-	try { return fs.realpathSync(absolute); } catch { return absolute; }
+	return guardCanonical(path.isAbsolute(target) ? path.resolve(target) : path.resolve(workspace, target));
 }
 
 /** Strip every trailing path separator except the root itself. */
@@ -1016,9 +1051,9 @@ function guardPrefixHit(target, prefixes, workspace) {
 	const hit = stripTrailingSeps(target);
 	for (const prefix of prefixes) {
 		const absolute = path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(workspace, prefix);
-		let base = absolute;
-		try { base = fs.realpathSync(absolute); } catch { /* prefix may not exist yet */ }
-		const trimmed = stripTrailingSeps(base);
+		// Same ancestor-realpath rule as targets: a symlinked prefix resolves
+		// to its real location before the containment check.
+		const trimmed = stripTrailingSeps(guardCanonical(absolute));
 		if (hit === trimmed) return true;
 		if (trimmed === path.sep ? hit.startsWith(path.sep) : hit.startsWith(trimmed + path.sep)) return true;
 	}
@@ -1044,18 +1079,27 @@ function guardDecide(exec, guard, workspace, member) {
 	if (!GUARD_WRITE_TOOLS.has(tool)) {
 		return { ...base, kind: 'allow', audited: false, reason: '未审计（不做路径判定）' };
 	}
-	const rawTarget = guardTargetOf(tool, exec?.arguments);
-	const target = typeof rawTarget === 'string' && rawTarget !== '' ? guardNormalize(rawTarget, workspace) : '';
+	const rawTargets = guardTargetsOf(tool, exec?.arguments);
+	// Fail-closed: an apply_patch whose headers yield no path is not judged —
+	// refuse it instead of guessing (reason names the missing parse).
+	if (tool === 'apply_patch' && rawTargets.length === 0) {
+		return { ...base, kind: 'deny', target: undefined, reason: `cabinet-guard: 成员「${resolvedMember}」的 apply_patch 解析不到任何文件路径（fail-closed 拒绝）` };
+	}
+	const judged = rawTargets.map((raw) => ({ raw, norm: guardNormalize(raw, workspace) }));
 	const own = guard.scopes.filter((scope) => guardMatchName(resolvedMember, scope.name));
 	const allowList = guard.scopes.map((scope) => `${scope.name} → ${scope.write.join(', ')}`).join('；') || '(未配置)';
-	const miss = `目标「${rawTarget === '' ? '(无路径)' : rawTarget}」不在允许写入范围；允许范围：${allowList}`;
-	if (target !== '' && own.some((scope) => guardPrefixHit(target, scope.write, workspace))) {
-		return { ...base, kind: 'allow', target, reason: `写入范围内：${rawTarget}` };
+	const inside = (entry) => entry.norm !== '' && own.some((scope) => guardPrefixHit(entry.norm, scope.write, workspace));
+	const outside = judged.filter((entry) => !inside(entry));
+	const targetField = judged.length > 1 ? judged.map((entry) => entry.norm) : (judged[0]?.norm ?? '');
+	if (judged.length > 0 && outside.length === 0) {
+		return { ...base, kind: 'allow', target: targetField, reason: `写入范围内：${rawTargets.join('、')}` };
 	}
+	const badList = outside.length > 0 ? outside.map((entry) => entry.raw).join('、') : '(无路径)';
+	const miss = `目标「${badList}」不在允许写入范围；允许范围：${allowList}`;
 	if (guard.mode === 'ask') {
-		return { ...base, kind: 'ask', target, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 越界，${miss}` };
+		return { ...base, kind: 'ask', target: targetField, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 越界，${miss}` };
 	}
-	return { ...base, kind: 'deny', target, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 被拒，${miss}` };
+	return { ...base, kind: 'deny', target: targetField, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 被拒，${miss}` };
 }
 
 /** 200-entry ring + best-effort JSONL append; append failure never throws out. */
@@ -1095,15 +1139,29 @@ function createGuardAudit() {
 }
 
 /**
- * Resolve the workspace this exec should be judged against: the session
- * workspace carried on the exec (DSH 0.3 Session creation meta cwd and
- * header cwd both surface as session.meta/session.cwd — dsh-session
- * types.d.ts `readonly cwd?`) beats the listener's service cwd and tags every
- * audit row `workspace=process-cwd-fallback`.
+ * Resolve the workspace this exec should be judged against, in host order:
+ * 1. the official 0.3 resolution — `ctx.workingDirectory.ensure(agent, signal)`
+ *    (dsh-tool-fs/src/session-cwd.ts sessionResolveOptions);
+ * 2. the Session creation header cwd (`agent.session.header.cwd`,
+ *    dsh-session/src/session.ts);
+ * 3. the legacy multi-candidate chain (session meta cwd, exec/agent
+ *    workspace, args.cwd) kept as a last resort.
+ * Returns undefined only when every source is absent; then the listener falls
+ * back to the service cwd and tags the audit rows
+ * `workspace=process-cwd-fallback`.
  */
-function execWorkspace(exec) {
+async function resolveExecWorkspace(ctx, exec) {
 	if (exec === null || typeof exec !== 'object') return undefined;
 	const agent = exec.agent !== null && typeof exec.agent === 'object' ? exec.agent : undefined;
+	try {
+		const wd = ctx?.get?.('workingDirectory');
+		if (wd !== undefined && wd !== null && typeof wd.ensure === 'function' && agent !== undefined) {
+			const cwd = await wd.ensure(agent, exec.signal);
+			if (typeof cwd === 'string' && cwd !== '') return cwd;
+		}
+	} catch { /* service absent / agent without owner — fall through */ }
+	const header = agent !== undefined && agent.session !== null && typeof agent.session === 'object' ? agent.session.header : undefined;
+	if (header !== undefined && header !== null && typeof header.cwd === 'string' && header.cwd !== '') return header.cwd;
 	const session = (agent !== undefined && agent.session !== null && typeof agent.session === 'object' ? agent.session : undefined)
 		?? (exec.session !== null && typeof exec.session === 'object' ? exec.session : undefined);
 	const args = exec.arguments !== null && typeof exec.arguments === 'object' ? exec.arguments : undefined;
@@ -1135,7 +1193,7 @@ function makeCabinetGuardListener({ ctx, config, audit, workspace, fallback }) {
 		// P0-a: judge paths against the session workspace carried on the exec;
 		// only when the host attaches none do we fall back to the service cwd,
 		// and then every audit row of this call carries the marker.
-		const sessionWorkspace = execWorkspace(exec);
+		const sessionWorkspace = await resolveExecWorkspace(ctx, exec);
 		const mark = sessionWorkspace === undefined ? ' workspace=process-cwd-fallback' : '';
 		const ws = sessionWorkspace ?? (typeof workspace === 'function' ? workspace() : workspace);
 		const member = guardMemberOf(ctx, exec);
@@ -1162,8 +1220,15 @@ function makeCabinetGuardListener({ ctx, config, audit, workspace, fallback }) {
 		}
 		// ask: hand the decision to the shared pipeline (serviceAsk →
 		// approval.request). Audit records 'ask' only — the approval outcome
-		// belongs to the host pipeline and is never claimed here.
-		audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'ask', audited: true, reason: decision.reason + mark });
+		// belongs to the host pipeline and is never claimed here. The append
+		// itself must land first: a write whose 'ask' row cannot be persisted
+		// is refused (same fail-closed rule as the allow branch), otherwise an
+		// approved write would run with no audit trail.
+		const askOutcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'ask', audited: true, reason: decision.reason + mark });
+		if (isWrite && !askOutcome.persisted) {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
+			return { kind: 'deny', reason: unavailable };
+		}
 		return { kind: 'ask', reason: decision.reason };
 	};
 }
@@ -1363,4 +1428,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMemberOf, guardMatchName, guardTargetOf, guardDecide, createGuardAudit, makeCabinetGuardListener, execWorkspace, stripTrailingSeps, guardPrefixHit, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMemberOf, guardMatchName, guardTargetsOf, guardCanonical, guardDecide, createGuardAudit, makeCabinetGuardListener, resolveExecWorkspace, stripTrailingSeps, guardPrefixHit, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };

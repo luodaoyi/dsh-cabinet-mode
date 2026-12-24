@@ -11,15 +11,24 @@
  *  6. namesOf throws (no runtime owner) → fall back to agent.id
  *  7. no subagents service → agent.id; no id → 'unknown'
  *  8. audit ring keeps insertion order; recent(1) returns only the last entry
- *     (and the JSONL append lands in a temp DSH_HOME, in order) + 200 cap
+ *     (JSONL append lands in a temp DSH_HOME, in order) + 200 cap
  *  9. bash is never path-judged: allow + audited:false (未审计), not refused
  * 10. unwritable DSH_HOME → write denied fail-closed, ring records it, no JSONL
  * 11. sink down → available pre-check denies the NEXT write before any ask
  * 12-14. config → env → file fallback priority (guard field, CABINET_GUARD)
  * 15. trailing separators: /tmp/out equals /tmp/out/, /tmp/outside never hits
- * 16. exec-carried session cwd beats the listener workspace (no marker)
- * 17. exec without cwd falls back and the audit reason is marked
- * 18. verify whitelist: DSH_HOME only on the pinned cabinet-audit.jsonl line
+ * 16. workspace order: workingDirectory.ensure wins (official 0.3 resolution)
+ * 17. workspace order: session header.cwd when the service is absent
+ * 18. no workspace source → service-cwd fallback, audit marker present
+ * 19. verify whitelist: DSH_HOME only on the pinned distill+audit sink lines
+ * 20. symlinked ancestor inside the prefix pointing OUTSIDE + new file → deny
+ *     (nearest-existing-ancestor realpath; lexical fallback would allow it)
+ * 21. target reached through a symlink INTO an allowed prefix → allow
+ * 22. apply_patch multi-file: every path inside the prefix → allow
+ * 23. apply_patch with one out-of-scope path → deny naming that path
+ * 24. apply_patch parsing no file header → deny fail-closed
+ * 25. mode=ask with an unwritable DSH_HOME → deny (the ask audit row must
+ *     persist first; no unaudited approval round-trip)
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -35,7 +44,15 @@ import {
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-guard-'));
+const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-guard-out-'));
 process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-guard-home-'));
+// Temp dirs are removed on a normal exit (assertion failures still keep them
+// for post-mortem; the process exits non-zero either way).
+process.on('exit', () => {
+	for (const dir of [workspace, outside, process.env.DSH_HOME]) {
+		try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+	}
+});
 
 // makeExec mirrors DSH 0.3: Agent carries no `.name` — identity comes from
 // subagents.namesOf(agent).self, falling back to agent.id.
@@ -67,11 +84,15 @@ const mkCtx = (namesOfMode = 'ok') => ({
 		};
 	}
 });
-const mkListener = (policy, { ctx = mkCtx(), namesOf } = {}) => {
+const mkListener = (policy, { ctx = mkCtx(), namesOf, workingDirectory } = {}) => {
 	const audit = createGuardAudit();
-	const boundCtx = namesOf !== undefined ? {
-		get: (key) => key === 'subagents' ? { namesOf } : undefined
-	} : ctx;
+	const boundCtx = {
+		get: (key) => {
+			if (key === 'subagents' && namesOf !== undefined) return { namesOf };
+			if (key === 'workingDirectory' && workingDirectory !== undefined) return workingDirectory;
+			return ctx.get(key);
+		}
+	};
 	return { audit, listen: makeCabinetGuardListener({ ctx: boundCtx, config: { guard: policy }, audit, workspace: () => workspace }) };
 };
 
@@ -305,24 +326,46 @@ await check('15) trailing separators: /tmp/out equals /tmp/out/, /tmp/outside ne
 	assert.equal(relDecide('allowedish').kind, 'deny', 'relative sibling never hits');
 });
 
-await check('16) exec-carried session cwd beats the listener workspace (no marker)', async () => {
+await check('16) workspace order: workingDirectory.ensure wins (official 0.3 resolution)', async () => {
 	const p0aPolicy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['allowed'] }], askTools: [] });
-	const { audit, listen } = mkListener(p0aPolicy);
-	const wsRoot = path.join(os.tmpdir(), 'cabinet-p0a-ws');
-	const exec = makeExec('write', { file_path: 'allowed/ok.txt' });
-	// DSH 0.3: Session carries creation meta with cwd (dsh-session types.d.ts).
-	exec.agent.session = { meta: { cwd: wsRoot } };
-	const decision = await listen(exec, next);
-	assert.equal(decision.kind, 'allow', 'session workspace resolves the relative write into scope');
-	const [entry] = audit.recent();
-	assert.ok(entry.target.startsWith(wsRoot + path.sep), `target must resolve under exec cwd, got ${entry.target}`);
-	assert.ok(!entry.target.startsWith(workspace + path.sep), 'service cwd must not be used while exec carries cwd');
-	assert.ok(!entry.reason.includes('workspace=process-cwd-fallback'), 'no marker when exec carries cwd');
+	const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-p0a-ws-'));
+	try {
+		let ensureCalls = 0;
+		const { audit, listen } = mkListener(p0aPolicy, {
+			workingDirectory: { ensure: async (agent, signal) => { ensureCalls += 1; assert.equal(agent.id, 'gongbu-shangshu'); assert.equal(signal, undefined); return wsRoot; } }
+		});
+		const exec = makeExec('write', { file_path: 'allowed/ok.txt' });
+		const decision = await listen(exec, next);
+		assert.equal(decision.kind, 'allow', 'ensure-provided workspace resolves the relative write into scope');
+		assert.equal(ensureCalls, 1, 'official resolution used');
+		const [entry] = audit.recent();
+		assert.ok(entry.target.startsWith(wsRoot + path.sep), `target must resolve under ensure cwd, got ${entry.target}`);
+		assert.ok(!entry.reason.includes('workspace=process-cwd-fallback'), 'no marker when ensure resolves');
+	} finally {
+		fs.rmSync(wsRoot, { recursive: true, force: true });
+	}
 });
 
-await check('17) exec without cwd falls back and the audit reason is marked', async () => {
+await check('17) workspace order: session header.cwd when the service is absent', async () => {
 	const p0aPolicy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['allowed'] }], askTools: [] });
-	const { audit, listen } = mkListener(p0aPolicy);
+	const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cabinet-header-ws-'));
+	try {
+		const { audit, listen } = mkListener(p0aPolicy, { ctx: { get: () => undefined } });
+		const exec = makeExec('write', { file_path: 'allowed/ok.txt' });
+		exec.agent.session = { header: { cwd: wsRoot } };
+		const decision = await listen(exec, next);
+		assert.equal(decision.kind, 'allow', 'header cwd resolves the relative write into scope');
+		const [entry] = audit.recent();
+		assert.ok(entry.target.startsWith(wsRoot + path.sep), `target must resolve under header cwd, got ${entry.target}`);
+		assert.ok(!entry.reason.includes('workspace=process-cwd-fallback'), 'no marker when header carries cwd');
+	} finally {
+		fs.rmSync(wsRoot, { recursive: true, force: true });
+	}
+});
+
+await check('18) no workspace source → service-cwd fallback, audit marker present', async () => {
+	const p0aPolicy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['allowed'] }], askTools: [] });
+	const { audit, listen } = mkListener(p0aPolicy, { ctx: { get: () => undefined } });
 	const decision = await listen(makeExec('write', { file_path: 'allowed/ok.txt' }), next);
 	assert.equal(decision.kind, 'allow', 'fallback workspace still judges the relative write');
 	const [entry] = audit.recent();
@@ -330,23 +373,117 @@ await check('17) exec without cwd falls back and the audit reason is marked', as
 	assert.ok(entry.reason.includes('workspace=process-cwd-fallback'), `audit reason must carry the fallback marker, got ${entry.reason}`);
 });
 
-await check('18) verify whitelist: DSH_HOME only on the pinned cabinet-audit.jsonl sink line', () => {
-	// The whitelist regex verify.mjs enforces; a second DSH_HOME read anywhere
-	// else in index.js (comment, import, other path join) must fail it.
+await check('19) verify whitelist: DSH_HOME only on the pinned distill+audit sink lines', () => {
+	// The dual-anchor whitelist verify.mjs enforces; a second DSH_HOME read
+	// anywhere else in index.js (comment, import, other path join) must fail it.
+	const distillSinkLine = /^\treturn path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-experience\.jsonl'\);$/;
 	const auditSinkLine = /^\tconst auditFile = \(\) => path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-audit\.jsonl'\);$/;
 	const indexSrc = fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8');
 	const dshHomeLines = indexSrc.split(/\r?\n/).filter((line) => line.includes('DSH_HOME'));
 	assert.ok(dshHomeLines.length >= 2, `distill + audit sink lines expected, got ${dshHomeLines.length}`);
-	const misplaced = dshHomeLines.filter((line) => !auditSinkLine.test(line) && !/cabinet-experience\.jsonl/.test(line));
+	const misplaced = dshHomeLines.filter((line) => !distillSinkLine.test(line) && !auditSinkLine.test(line));
 	assert.deepEqual(misplaced, [], `DSH_HOME outside the pinned sink lines: ${misplaced.join(' | ')}`);
 	// Negative: a smuggled line fails the anchored regex.
 	const smuggled = "\tconst other = path.join(process.env.DSH_HOME, 'x');";
 	assert.equal(auditSinkLine.test(smuggled), false, 'anchored regex rejects any non-sink DSH_HOME line');
 });
 
+await check('20) symlinked ancestor inside the prefix pointing OUTSIDE + new file → deny (P0)', async () => {
+	// workspace/link → outside (an allowed prefix directory relocated by symlink).
+	// The new file does not exist, so a plain realpath of the whole target
+	// fails; the nearest-existing-ancestor resolution must see through the
+	// symlink and refuse the out-of-scope write the lexical path would allow.
+	const link = path.join(workspace, 'link');
+	try { fs.rmSync(link, { force: true }); } catch { /* absent */ }
+	fs.symlinkSync(outside, link, 'dir');
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['.'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: 'link/new.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', `symlink escape must be denied, got ${decision.kind}: ${decision.reason}`);
+	assert.ok(String(decision.target).startsWith(fs.realpathSync(outside)), `judged by real location, got ${decision.target}`);
+});
+
+await check('21) target reached through a symlink INTO an allowed prefix → allow', async () => {
+	// scope points at the real directory; the model writes through the
+	// symlinked spelling — both must canonicalize to the same location.
+	const link = path.join(workspace, 'inlink');
+	try { fs.rmSync(link, { force: true }); } catch { /* absent */ }
+	fs.mkdirSync(path.join(workspace, 'cabinet-fork'), { recursive: true });
+	fs.symlinkSync(path.join(workspace, 'cabinet-fork'), link, 'dir');
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const decision = guardDecide({ name: 'write', arguments: { file_path: 'inlink/ok.txt' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'allow', `symlink into scope must be allowed, got ${decision.kind}: ${decision.reason}`);
+});
+
+await check('22) apply_patch multi-file: every path inside the prefix → allow', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const input = [
+		'*** Begin Patch',
+		'*** Add File: cabinet-fork/a.txt',
+		'+one',
+		'*** Update File: cabinet-fork/b.txt',
+		'@@ -1 +1 @@',
+		'-old',
+		'+new',
+		'*** End Patch'
+	].join('\n');
+	const decision = guardDecide({ name: 'apply_patch', arguments: { input }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'allow', decision.reason);
+	assert.ok(Array.isArray(decision.target), 'multi-path target recorded as array');
+	assert.equal(decision.target.length, 2);
+});
+
+await check('23) apply_patch with one out-of-scope path → deny naming that path', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const input = [
+		'*** Begin Patch',
+		'*** Add File: cabinet-fork/ok.txt',
+		'+in',
+		'*** Add File: elsewhere/leak.txt',
+		'+out',
+		'*** End Patch'
+	].join('\n');
+	const decision = guardDecide({ name: 'apply_patch', arguments: { input }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'one bad path refuses the whole patch');
+	assert.match(decision.reason, /elsewhere\/leak\.txt/);
+	assert.ok(!/cabinet-fork\/ok\.txt/.test(decision.reason.split('允许范围')[0]), 'only the offending path is listed as bad');
+});
+
+await check('24) apply_patch parsing no file header → deny fail-closed', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const decision = guardDecide({ name: 'apply_patch', arguments: { input: '*** Begin Patch\nnot a header line\n*** End Patch' }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'unparseable patch is refused, never passed');
+	assert.match(decision.reason, /解析不到任何文件路径/);
+});
+
+await check('25) mode=ask with an unwritable DSH_HOME → deny (ask audit must persist first)', async () => {
+	const savedHome = process.env.DSH_HOME;
+	const blocker = path.join(os.tmpdir(), `cabinet-guard-block3-${Date.now()}`);
+	fs.writeFileSync(blocker, 'not a directory');
+	process.env.DSH_HOME = blocker;
+	try {
+		let approvalCalls = 0;
+		const { audit, listen } = mkListener(askPolicy, {
+			ctx: { get: (key) => key === 'approval' ? { request: async () => { approvalCalls += 1; return 'allowed-once'; } } : mkCtx().get(key) }
+		});
+		// Fresh audit: the first out-of-scope write tries to append its 'ask'
+		// row while available is still true, the append fails, and the guard
+		// must refuse instead of launching an unaudited approval round-trip.
+		const decision = await listen(makeExec('write', { file_path: 'elsewhere/x.txt' }), next);
+		assert.equal(decision.kind, 'deny', 'unpersistable ask row → deny, not ask');
+		assert.match(decision.reason, /审计不可用，拒绝写入/);
+		assert.equal(audit.available, false, 'sink flipped by the failed ask append');
+		assert.equal(approvalCalls, 0, 'no approval round-trip without an audit trail');
+		const last = audit.recent(1)[0];
+		assert.equal(last.decision, 'deny');
+	} finally {
+		process.env.DSH_HOME = savedHome;
+		fs.rmSync(blocker, { force: true });
+	}
+});
+
 assert.equal(normalizeGuard(undefined), null);
 assert.equal(normalizeGuard({ mode: 'off' }), null);
 assert.equal(guardDecide(makeExec('read', {}), denyPolicy, workspace).audited, false);
 
-assert.equal(passed, 18);
-console.log(`test-guard: ${passed}/18 PASS`);
+assert.equal(passed, 25);
+console.log(`test-guard: ${passed}/25 PASS`);
