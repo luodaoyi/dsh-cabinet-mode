@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-24
+
 ### Fixed
 - Read the host session plugin-record API from `@deepseek-ai/dsh-session-store` first and keep `@deepseek-ai/dsh-session` as the legacy fallback, so member model overrides still apply on DSH 0.3.0-rc.2. Only a missing requested package is silent; transitive missing dependencies and other import failures warn once. When neither package exposes `Session`/`appendPluginRecord`/`pluginRecordOf`, no ownership projection is registered and overrides stay fail-closed.
 
