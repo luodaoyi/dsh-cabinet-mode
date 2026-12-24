@@ -35,6 +35,10 @@
  *     of scope), never silently skipped
  * 28. askTools non-write tool (bash) + unwritable DSH_HOME → deny (every
  *     ask row must persist, not just write-class asks)
+ * 29. U+0085 (NEL) indented header mixed with a legal one → deny naming the
+ *     out-of-scope path (host trim uses /\p{White_Space}/, JS trim does not
+ *     strip NEL — the guard must match the host parser)
+ * 30. patch with only a U+0085-indented header → deny (extracted, judged)
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -43,7 +47,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
 	normalizeGuard, resolveCabinetField, cabinetConfigFile,
-	guardDecide, guardMemberOf,
+	guardDecide, guardMemberOf, guardTrim,
 	createGuardAudit,
 	makeCabinetGuardListener
 } from '../index.js';
@@ -546,5 +550,30 @@ assert.equal(normalizeGuard(undefined), null);
 assert.equal(normalizeGuard({ mode: 'off' }), null);
 assert.equal(guardDecide(makeExec('read', {}), denyPolicy, workspace).audited, false);
 
-assert.equal(passed, 28);
-console.log(`test-guard: ${passed}/28 PASS`);
+await check('29) U+0085-indented header mixed with a legal one → deny naming the path', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const input = [
+		'*** Begin Patch',
+		'*** Add File: cabinet-fork/ok.txt',
+		'+in',
+		'\u0085*** Add File: /etc/nel-leak.txt',
+		'+smuggled',
+		'*** End Patch'
+	].join('\n');
+	const decision = guardDecide({ name: 'apply_patch', arguments: { input }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'NEL-indented out-of-scope header must be extracted and refused');
+	assert.match(decision.reason, /\/etc\/nel-leak\.txt/);
+});
+
+await check('30) patch with only a U+0085-indented header → deny (extracted, judged)', () => {
+	const policy = normalizeGuard({ mode: 'deny', scopes: [{ name: 'gongbu-shangshu*', write: ['cabinet-fork/'] }], askTools: [] });
+	const input = ['*** Begin Patch', '\u0085*** Add File: /etc/nel-only.txt', '+smuggled', '*** End Patch'].join('\n');
+	const decision = guardDecide({ name: 'apply_patch', arguments: { input }, agent: { id: 'gongbu-shangshu' } }, policy, workspace);
+	assert.equal(decision.kind, 'deny', 'NEL header is extracted and judged, not ignored');
+	assert.match(decision.reason, /\/etc\/nel-only\.txt/);
+	// Path values are trimmed with the same Unicode class too.
+	assert.equal(guardTrim('\u0085/tmp/x\u0085'), '/tmp/x');
+});
+
+assert.equal(passed, 30);
+console.log(`test-guard: ${passed}/30 PASS`);

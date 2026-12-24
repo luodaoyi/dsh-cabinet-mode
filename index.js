@@ -980,6 +980,17 @@ function guardMatchName(member, pattern) {
 	return member === pattern;
 }
 
+/**
+ * Unicode-White_Space trim, host-identical (dsh-fs-patch parse.ts): strips
+ * every codepoint matched by /\p{White_Space}/u at both ends — unlike
+ * String.trim(), which does not remove U+0085 NEL. Used for patch header
+ * lines and extracted paths so the guard and the host parser agree on what
+ * counts as a header.
+ */
+function guardTrim(value) {
+	return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+}
+
 /** Pull the write target(s) from a write/edit/apply_patch invocation. */
 function guardTargetsOf(tool, args) {
 	if (!GUARD_WRITE_TOOLS.has(tool)) return [];
@@ -993,17 +1004,18 @@ function guardTargetsOf(tool, args) {
 	}
 	// DSH 0.3 apply_patch carries the whole patch as `{input}`; extract every
 	// file header line (Add/Update/Delete/Move) — a patch may touch many files.
-	// Each line is trimmed before header matching, mirroring the host parser
-	// (dsh-fs-patch parse.ts trims per line): an indented header must still
-	// be extracted, never skipped — over-extraction fails closed, skipping
-	// would let an indented out-of-scope path slip through unjudged.
+	// Trimming uses the host's Unicode White_Space class (dsh-fs-patch
+	// parse.ts WHITE_SPACE = /\p{White_Space}/u — also strips U+0085 NEL,
+	// which JS String.trim does NOT), so an indented header, whatever the
+	// indent codepoint, must still be extracted — over-extraction fails
+	// closed, skipping would let an indented out-of-scope path slip through.
 	if (tool === 'apply_patch' && typeof args.input === 'string') {
 		const paths = [];
 		for (const line of args.input.split(/\r?\n/)) {
-			const trimmed = line.trim();
+			const trimmed = guardTrim(line);
 			const match = /^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$/.exec(trimmed);
 			if (match !== null) {
-				const p = (match[1] ?? match[2] ?? '').trim();
+				const p = guardTrim(match[1] ?? match[2] ?? '');
 				if (p !== '' && !paths.includes(p)) paths.push(p);
 			}
 		}
@@ -1434,4 +1446,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMemberOf, guardMatchName, guardTargetsOf, guardCanonical, guardDecide, createGuardAudit, makeCabinetGuardListener, resolveExecWorkspace, stripTrailingSeps, guardPrefixHit, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMemberOf, guardMatchName, guardTargetsOf, guardCanonical, guardTrim, guardDecide, createGuardAudit, makeCabinetGuardListener, resolveExecWorkspace, stripTrailingSeps, guardPrefixHit, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
