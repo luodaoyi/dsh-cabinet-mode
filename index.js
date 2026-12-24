@@ -173,6 +173,9 @@ const Config = z.object({
 	avatarDali: z.any().default('').volatile(),
 	avatarYushi: z.any().default('').volatile(),
 	associationMode: z.any().default(false).volatile(),
+	// Runtime write guard: { mode: 'off'|'ask'|'deny', scopes: [{name, write:[prefix]}], askTools: [tool] }.
+	// Kept as z.any() like the other fields; normalizeGuard() validates at use time.
+	guard: z.any().default({}),
 	// Experience distill: { enabled, endpoint, minTurns, maxRecords }.
 	// Kept as z.any() like the other fields; normalizeDistill() validates at use time.
 	distill: z.any().default({})
@@ -928,6 +931,243 @@ function makeExperienceDistiller({ ctx, config, warn, fallback }) {
 	return dispose;
 }
 
+// ── Runtime cabinet guard: write-scope enforcement, audit ring, ask gate ──
+// Default off (normalizeGuard returns null). Enforced in `tools/pre-execute`
+// (DSH 0.3 waterfall, shared-DQyaYz78.js:1461): the listener returns
+// `{kind:'deny', reason}` to refuse and `{kind:'ask', reason}` for the shared
+// pipeline's serviceAsk → approval.request (missing approval support degrades
+// to deny host-side, so this listener never calls approval itself — no double
+// prompt), and audits every decision to a 200-entry ring plus a best-effort
+// JSONL append under the profile home's logs/cabinet-audit.jsonl (append
+// failures never affect the call; the home env var is read on the pinned line).
+
+const GUARD_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch']);
+const GUARD_AUDIT_RING_MAX = 200;
+
+/** Validate raw config into a guard policy, or null when enforcement is off. */
+function normalizeGuard(raw) {
+	if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+	const mode = raw.mode === 'ask' || raw.mode === 'deny' ? raw.mode : 'off';
+	if (mode === 'off') return null;
+	const scopes = Array.isArray(raw.scopes) ? raw.scopes.map((entry) => {
+		if (entry === null || typeof entry !== 'object') return null;
+		const name = typeof entry.name === 'string' ? entry.name : '';
+		const write = Array.isArray(entry.write) ? entry.write.filter((prefix) => typeof prefix === 'string' && prefix !== '') : [];
+		return name !== '' && write.length > 0 ? { name, write } : null;
+	}).filter((entry) => entry !== null) : [];
+	const askTools = Array.isArray(raw.askTools) ? raw.askTools.filter((tool) => typeof tool === 'string' && tool !== '') : [];
+	return { mode, scopes, askTools };
+}
+
+/**
+ * DSH 0.3 caller identity for scope matching: Agent has no `.name`, so read
+ * the subagent-tree name (`namesOf(agent).self` — lead / path name / session
+ * id; throws when the caller has no active runtime owner) and fall back to
+ * the agent id, then 'unknown'.
+ */
+function guardMemberOf(ctx, exec) {
+	try {
+		const names = ctx?.get?.('subagents')?.namesOf?.(exec?.agent);
+		if (names !== undefined && names !== null && typeof names.self === 'string' && names.self !== '') return names.self;
+	} catch { /* no runtime owner / service absent */ }
+	const id = exec?.agent?.id;
+	return typeof id === 'string' && id !== '' ? id : 'unknown';
+}
+
+/** `gongbu-shangshu*` prefix glob, otherwise exact member-name match. */
+function guardMatchName(member, pattern) {
+	if (pattern.endsWith('*')) return member.startsWith(pattern.slice(0, -1));
+	return member === pattern;
+}
+
+/** Pull the write target from a write/edit/apply_patch invocation. */
+function guardTargetOf(tool, args) {
+	if (!GUARD_WRITE_TOOLS.has(tool)) return undefined;
+	if (args === null || typeof args !== 'object') return '';
+	if (typeof args.file_path === 'string') return args.file_path;
+	if (typeof args.path === 'string') return args.path;
+	if (typeof args.filePath === 'string') return args.filePath;
+	if (Array.isArray(args.edits)) {
+		const withPath = args.edits.find((edit) => edit !== null && typeof edit === 'object' && typeof edit.path === 'string');
+		if (withPath !== undefined) return withPath.path;
+	}
+	return '';
+}
+
+/** Resolve to an absolute real path; unresolvable paths stay absolute (new files). */
+function guardNormalize(target, workspace) {
+	const absolute = path.isAbsolute(target) ? path.resolve(target) : path.resolve(workspace, target);
+	try { return fs.realpathSync(absolute); } catch { return absolute; }
+}
+
+/** Strip every trailing path separator except the root itself. */
+function stripTrailingSeps(p) {
+	let out = String(p);
+	while (out.length > 1 && out.endsWith(path.sep)) out = out.slice(0, -1);
+	return out;
+}
+
+/**
+ * Path-prefix hit: equal to the prefix or inside it. Trailing separators are
+ * stripped on BOTH sides, so `/tmp/out` and `/tmp/out/` are equivalent in any
+ * combination, while `/tmp/outside` never matches the `/tmp/out` prefix.
+ */
+function guardPrefixHit(target, prefixes, workspace) {
+	const hit = stripTrailingSeps(target);
+	for (const prefix of prefixes) {
+		const absolute = path.isAbsolute(prefix) ? path.resolve(prefix) : path.resolve(workspace, prefix);
+		let base = absolute;
+		try { base = fs.realpathSync(absolute); } catch { /* prefix may not exist yet */ }
+		const trimmed = stripTrailingSeps(base);
+		if (hit === trimmed) return true;
+		if (trimmed === path.sep ? hit.startsWith(path.sep) : hit.startsWith(trimmed + path.sep)) return true;
+	}
+	return false;
+}
+
+/**
+ * Pure decision for one execution: allow / deny / ask with a human reason.
+ * `member` comes from guardMemberOf (0.3 namesOf chain); omitting it keeps
+ * the agent-id fallback for direct unit calls. `audited:false` marks calls
+ * policy did not path-judge (bash and other read-only tools) — recorded as
+ * 未审计, never falsely refused.
+ */
+function guardDecide(exec, guard, workspace, member) {
+	const tool = typeof exec?.name === 'string' ? exec.name : '';
+	const resolvedMember = typeof member === 'string' && member !== '' ? member
+		: typeof exec?.agent?.id === 'string' && exec.agent.id !== '' ? exec.agent.id : 'unknown';
+	const base = { member: resolvedMember, tool, target: undefined, audited: true };
+	if (guard === null) return { ...base, kind: 'allow', audited: false, reason: 'guard off' };
+	if (guard.askTools.includes(tool)) {
+		return { ...base, kind: 'ask', reason: `cabinet-guard: 工具「${tool}」需要审批（成员 ${resolvedMember}）` };
+	}
+	if (!GUARD_WRITE_TOOLS.has(tool)) {
+		return { ...base, kind: 'allow', audited: false, reason: '未审计（不做路径判定）' };
+	}
+	const rawTarget = guardTargetOf(tool, exec?.arguments);
+	const target = typeof rawTarget === 'string' && rawTarget !== '' ? guardNormalize(rawTarget, workspace) : '';
+	const own = guard.scopes.filter((scope) => guardMatchName(resolvedMember, scope.name));
+	const allowList = guard.scopes.map((scope) => `${scope.name} → ${scope.write.join(', ')}`).join('；') || '(未配置)';
+	const miss = `目标「${rawTarget === '' ? '(无路径)' : rawTarget}」不在允许写入范围；允许范围：${allowList}`;
+	if (target !== '' && own.some((scope) => guardPrefixHit(target, scope.write, workspace))) {
+		return { ...base, kind: 'allow', target, reason: `写入范围内：${rawTarget}` };
+	}
+	if (guard.mode === 'ask') {
+		return { ...base, kind: 'ask', target, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 越界，${miss}` };
+	}
+	return { ...base, kind: 'deny', target, reason: `cabinet-guard: 成员「${resolvedMember}」的 ${tool} 被拒，${miss}` };
+}
+
+/** 200-entry ring + best-effort JSONL append; append failure never throws out. */
+function createGuardAudit() {
+	const ring = [];
+	// Fail-closed sink: once an append fails the audit is marked unavailable and
+	// write-class tools are refused (mode≠off) instead of passing unaudited.
+	// The home env var appears only on this line — verify whitelists exactly it.
+	let available = true;
+	const auditFile = () => path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'logs', 'cabinet-audit.jsonl');
+	const append = (record) => {
+		if (!available) return false;
+		try {
+			const file = auditFile();
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.appendFileSync(file, JSON.stringify(record) + '\n');
+			return true;
+		} catch {
+			available = false;
+			return false;
+		}
+	};
+	return {
+		get available() { return available; },
+		auditFile,
+		push(entry) {
+			const record = { time: new Date().toISOString(), ...entry };
+			ring.push(record);
+			if (ring.length > GUARD_AUDIT_RING_MAX) ring.splice(0, ring.length - GUARD_AUDIT_RING_MAX);
+			return { record, persisted: append(record) };
+		},
+		recent(limit) {
+			const want = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), ring.length) : ring.length;
+			return ring.slice(ring.length - want);
+		}
+	};
+}
+
+/**
+ * Resolve the workspace this exec should be judged against: the session
+ * workspace carried on the exec (DSH 0.3 Session creation meta cwd and
+ * header cwd both surface as session.meta/session.cwd — dsh-session
+ * types.d.ts `readonly cwd?`) beats the listener's service cwd and tags every
+ * audit row `workspace=process-cwd-fallback`.
+ */
+function execWorkspace(exec) {
+	if (exec === null || typeof exec !== 'object') return undefined;
+	const agent = exec.agent !== null && typeof exec.agent === 'object' ? exec.agent : undefined;
+	const session = (agent !== undefined && agent.session !== null && typeof agent.session === 'object' ? agent.session : undefined)
+		?? (exec.session !== null && typeof exec.session === 'object' ? exec.session : undefined);
+	const args = exec.arguments !== null && typeof exec.arguments === 'object' ? exec.arguments : undefined;
+	const candidates = [
+		session !== undefined && session.meta !== null && typeof session.meta === 'object' ? session.meta.cwd : undefined,
+		session !== undefined ? session.cwd : undefined,
+		agent !== undefined && agent.meta !== null && typeof agent.meta === 'object' ? agent.meta.cwd : undefined,
+		exec.workspace,
+		agent !== undefined ? agent.workspace : undefined,
+		args !== undefined ? args.cwd : undefined
+	];
+	for (const candidate of candidates) {
+		if (typeof candidate === 'string' && candidate !== '') return candidate;
+	}
+	return undefined;
+}
+
+/**
+ * Build the `tools/pre-execute` listener. Reads config live through readField
+ * so a volatile `guard` edit applies without remount; falls back to the
+ * startup-resolved guard config when the live row is empty. Registered with
+ * {prepend:true} so policy runs before other pre-execute listeners.
+ */
+function makeCabinetGuardListener({ ctx, config, audit, workspace, fallback }) {
+	return async (exec, next) => {
+		const live = readField(config, 'guard');
+		const guard = normalizeGuard(isNonEmptyObject(live) ? live : fallback);
+		if (guard === null) return next();
+		// P0-a: judge paths against the session workspace carried on the exec;
+		// only when the host attaches none do we fall back to the service cwd,
+		// and then every audit row of this call carries the marker.
+		const sessionWorkspace = execWorkspace(exec);
+		const mark = sessionWorkspace === undefined ? ' workspace=process-cwd-fallback' : '';
+		const ws = sessionWorkspace ?? (typeof workspace === 'function' ? workspace() : workspace);
+		const member = guardMemberOf(ctx, exec);
+		const decision = guardDecide(exec, guard, ws, member);
+		const isWrite = GUARD_WRITE_TOOLS.has(decision.tool);
+		const unavailable = `cabinet-guard: 审计不可用，拒绝写入（成员 ${decision.member} 的 ${decision.tool}，目标 ${decision.target ?? '(无路径)'}）`;
+		// Fail-closed: an unauditable write is refused even before path judgment.
+		if (isWrite && !audit.available) {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
+			return { kind: 'deny', reason: unavailable };
+		}
+		if (decision.kind === 'allow') {
+			const outcome = audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'allow', audited: decision.audited, reason: decision.reason + mark });
+			// The very append that just failed flips the sink: refuse the write.
+			if (isWrite && !outcome.persisted) {
+				audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: unavailable + mark });
+				return { kind: 'deny', reason: unavailable };
+			}
+			return next();
+		}
+		if (decision.kind === 'deny') {
+			audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'deny', audited: true, reason: decision.reason + mark });
+			return { kind: 'deny', reason: decision.reason };
+		}
+		// ask: hand the decision to the shared pipeline (serviceAsk →
+		// approval.request). Audit records 'ask' only — the approval outcome
+		// belongs to the host pipeline and is never claimed here.
+		audit.push({ member: decision.member, tool: decision.tool, target: decision.target, decision: 'ask', audited: true, reason: decision.reason + mark });
+		return { kind: 'ask', reason: decision.reason };
+	};
+}
+
 /** Host plugin entry. */
 function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, sessionApi) {
 	let active = true;
@@ -1042,6 +1282,23 @@ const inject = ['systemPrompt', 'loader', 'sessionProjections'];
 
 /** Register the runtime member block as a prompt section. */
 async function apply(ctx, config) {
+	// Guard config fallback chain (P0): profile patches cannot reach this row,
+	// so guard resolves once at startup through config -> env -> file -> off.
+	// Failures degrade to off with one warn; the effective source is logged once.
+	const guardFallback = resolveCabinetField({ config, field: 'guard', envName: 'CABINET_GUARD', env: process.env });
+	if (guardFallback.warning !== undefined) { try { ctx.logger?.warn?.(guardFallback.warning); } catch { /* logger unavailable */ } }
+	// One stdout line, only when something is actually configured (ctx.logger
+	// never reaches stdout and carries no marker string).
+	if (guardFallback.source !== 'off') {
+		try { console.log(`cabinet: config source guard=${guardFallback.source}`); } catch { /* console unavailable */ }
+	}
+	// Runtime write guard + audit ring, exposed for the panel as `cabinet-audit`.
+	const guardAudit = createGuardAudit();
+	try { ctx.set('cabinet-audit', { recent: (limit) => guardAudit.recent(limit) }); } catch { /* service registry unavailable */ }
+	ctx.effect(() => {
+		const off = ctx.on('tools/pre-execute', makeCabinetGuardListener({ ctx, config, audit: guardAudit, workspace: () => process.cwd(), fallback: guardFallback.raw }), { prepend: true });
+		return () => { try { off?.(); } catch { /* already disposed */ } };
+	}, 'cabinet: write guard');
 	// Distill config fallback chain (P0): profile patches cannot reach this row,
 	// so distill resolves once at startup through config -> env -> file -> off.
 	// Failures degrade to off with one warn; the effective source is logged once.
@@ -1106,4 +1363,4 @@ async function apply(ctx, config) {
 	}, 'cabinet-member: model selection');
 }
 
-export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };
+export { prepareModelSessionApi, bureauOf, membershipOf, sectionText, memberBlock, memberModel, modelRoute, clampModel, attachMemberModel, associationModeOf, associationLine, normalizeGuard, guardMemberOf, guardMatchName, guardTargetOf, guardDecide, createGuardAudit, makeCabinetGuardListener, execWorkspace, stripTrailingSeps, guardPrefixHit, normalizeDistill, buildExperienceRecord, postExperienceJson, experienceFilePath, appendExperienceJsonl, sinkExperience, slimDistillEvent, makeExperienceDistiller, experiencePartialPath, writeExperiencePartial, removeExperiencePartial, verdictTeamCabinet, initialExperienceState, foldExperienceEvent, resolveCabinetField, parseCabinetJson, isNonEmptyObject, cabinetConfigFile, Config, DEFAULT_LEAD_PROMPT, DEFAULT_MEMBER_PROMPTS, MEMBER_KEYS, MEMBER_LABELS, MEMBER_SECTION, MAX_AVATAR_LENGTH, MAX_MODEL_LENGTH, MAX_NAME_LENGTH, MAX_PROMPT_LENGTH, apply, inject, name };

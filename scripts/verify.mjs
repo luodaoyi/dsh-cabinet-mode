@@ -184,10 +184,15 @@ if (pkg) {
   // anchored with no comment prefix. Any other read (import/require/join/comment
   // replica) turns this red.
   const distillSinkLine = /^\treturn path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-experience\.jsonl'\);$/;
+  // Second whitelist entry: the runtime guard's pinned audit sink line. A line
+  // carrying the home env var must BE one of the two sink definitions
+  // (anchored, tab-indented) — re-creating that text in a comment or any other
+  // read turns this red. Enforced by test-guard too.
+  const auditSinkLine = /^\tconst auditFile = \(\) => path\.join\(process\.env\.DSH_HOME \|\| path\.join\(os\.homedir\(\), '\.dsh'\), 'logs', 'cabinet-audit\.jsonl'\);$/;
   const dshHomeLines = indexSrc.split(/\r?\n/).filter((line) => line.includes('DSH_HOME'));
-  const misplacedDshHome = dshHomeLines.filter((line) => !distillSinkLine.test(line));
-  if (misplacedDshHome.length > 0) problems.push('index.js uses DSH_HOME outside the pinned cabinet-experience.jsonl sink line');
-  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, DSH_HOME only on the cabinet-experience.jsonl sink line)');
+  const misplacedDshHome = dshHomeLines.filter((line) => !distillSinkLine.test(line) && !auditSinkLine.test(line));
+  if (misplacedDshHome.length > 0) problems.push('index.js uses DSH_HOME outside the pinned cabinet-experience/cabinet-audit sink lines');
+  if (problems.length === 0) ok('index.js: Config + cabinet:member section (per-assembly text, no interpolation, tryMembership, DSH_HOME only on the cabinet-experience/cabinet-audit sink lines)');
   else bad('index.js member injection', problems.join('; '));
 
   const injectUi = Array.isArray(pkg?.dsh?.client?.inject) && pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings');
@@ -526,7 +531,7 @@ if (existsSync(PATCH_PATH)) {
 }
 
 // ---------- fallback scripts ----------
-for (const test of ['test-member-settings.mjs', 'test-model-routing.mjs', 'test-model-picker.mjs', 'test-install.mjs', 'test-client.mjs', 'test-pr42-safe.mjs', 'test-rail-redesign-regression.mjs', 'test-browser-runner-cleanup.mjs', 'test-groupchat-reducer.mjs', 'test-groupchat-v2-regression.mjs', 'test-groupchat-lifecycle.mjs', 'test-client-inject.mjs', 'test-avatars.mjs', 'test-roster.mjs']) {
+for (const test of ['test-guard.mjs', 'test-member-settings.mjs', 'test-model-routing.mjs', 'test-model-picker.mjs', 'test-install.mjs', 'test-client.mjs', 'test-pr42-safe.mjs', 'test-rail-redesign-regression.mjs', 'test-browser-runner-cleanup.mjs', 'test-groupchat-reducer.mjs', 'test-groupchat-v2-regression.mjs', 'test-groupchat-lifecycle.mjs', 'test-client-inject.mjs', 'test-avatars.mjs', 'test-roster.mjs']) {
   const result = spawnSync(process.execPath, [join(ROOT, 'scripts', test)], {
     encoding: 'utf8', timeout: 30000, windowsHide: true,
   });
