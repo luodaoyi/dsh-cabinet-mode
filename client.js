@@ -6892,6 +6892,11 @@ return {
     cancelModal(snapshot) {
       if (!active || state.busy) return;
       if (!snapshot || snapshot.dirty !== true) { this.cancel(); return; }
+      // Invalidate in-flight avatar uploads first: their decode resolves after
+      // this restore, and without the epoch bump the upload guard still passes
+      // and writes the cancelled image back into the restored draft.
+      epoch++;
+      uploads = {};
       state.draft = { ...snapshot.draft };
       state.avatars = { ...snapshot.avatars };
       state.errors = { ...snapshot.errors };
@@ -7981,7 +7986,18 @@ return {
             // with a clean list the legacy full cancel runs, which is what still
             // discards a freshly added, never-saved custom row. The list-level
             // 取消 button keeps calling editor.cancel() directly.
-            const closeEditor = () => { editor.cancelModal(modalSnapshotRef.current); modalSnapshotRef.current = null; setEditingKey(''); };
+            const closeEditor = () => {
+              // A modal Save (or any external form write) advances the form
+              // revision, which makes the snapshot taken at open stale: rolling
+              // it back would undo the save and re-dirty the list. Only a
+              // snapshot whose revision still matches the live state may
+              // restore; otherwise pass null so cancelModal falls back to the
+              // legacy cancel and adopts the current form.
+              const snapshot = modalSnapshotRef.current;
+              editor.cancelModal(snapshot !== null && snapshot !== undefined && snapshot.revision === editor.state.revision ? snapshot : null);
+              modalSnapshotRef.current = null;
+              setEditingKey('');
+            };
             // Esc closes the modal. The listener lives in an effect so the
             // document handler is added once per mount and removed on unmount —
             // no leak, and the modal state itself stays a plain useState.

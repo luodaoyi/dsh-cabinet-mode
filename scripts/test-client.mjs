@@ -93,6 +93,10 @@ const PAGE_NOW = Date.now();
 // ageOf 保序：原值越大 ⇒ 时间越新，且所有映射结果都落在最近 ~12 天内
 // （小于 30 天窗口，不会触发新鲜度过滤），既有排序断言的语义不变。
 const ageOf = (value) => PAGE_NOW - (1000000 - value);
+// Avatar-decode seam for the in-flight upload test: the default rejection is
+// behaviour-identical to the harness having no createImageBitmap (decode
+// error); a test may swap impl to hold a decode open across a cancel.
+const bitmapGate = { impl: () => Promise.reject(new Error('createImageBitmap unavailable')) };
 const exportList = 'return { inject, apply, avatarFor, displayName, chatBubbleName, chatBubbleNames, bureauOf, CabinetPanel, MemberCard, MemberDispatch, TaskLine, buildConnectorPaths, zh, en, BUREAUX, AVATARS, setMemberConfig, memberLabel, configuredAvatar, configuredPrompt, factoryPromptFor, DEFAULT_MEMBER_PROMPTS, DEFAULT_LEAD_PROMPT, CabinetMemberSettings, MemoryPluginCard, memoryPluginInstalledOf, formatTokenCount, formatElapsed, tokenTotalOf, usageFor, planProjectionRequests, teamUsageOf, groupChatFold, markdownBlocksOf, markdownBlocksCached, inlineMarkdownTokens, markdownLinkHref, modelOptionsOf, modelCatalogNotice, modelSelectionOf, cabinetSessionChoices, cabinetSessionFilters, cabinetSessionGroups, defaultCabinetSession, CabinetMarkdown, CabinetPage, CabinetPanelIcon, GroupChatRow, STYLE_CSS, cabinetGroupMemberStates, mergeGroupChat, cabinetChatViewRows, chatStampNeeded, nearChatBottom, scrollChatToBottom, scrollFollowingTail, cabinetScopeRows, openCabinetSession, setMemberWriter };';
 runInNewContext(source.replace(exportPoint, exportList), {
   setTimeout: (fn, ms) => setTimeout(fn, ms === 120000 ? 20 : ms), clearTimeout,
@@ -103,6 +107,7 @@ runInNewContext(source.replace(exportPoint, exportList), {
   // the VM realm has no web globals, so the host AbortController stands in.
   AbortController,
   console,
+  createImageBitmap: (file) => bitmapGate.impl(file),
   localStorage: pluginSpecStorage, window: { __ModuleLoader__: { load: ({ factory }) => {
     client = factory((name) => {
       // The web boot seeds the primitives table; this harness deliberately does
@@ -4020,6 +4025,120 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
     client.setMemberWriter(null);
     client.setMemberConfig({ members: [] });
     persistentRefs = null;
+  }
+
+  // 复评两条 MEDIUM：①在途头像上传在模态取消后不得回写（cancelModal 先失效 epoch）；
+  // ②列表 dirty→模态 Save→关闭不得回滚刚保存的修改（快照 revision 过期即回退 legacy cancel）。
+  {
+    const flushEffects = () => {
+      const queued = recordedEffects.splice(0, recordedEffects.length);
+      for (const entry of queued) entry.fn();
+    };
+    const makeForm = (members, revision) => {
+      let listener = null;
+      let snap = { status: 'ready', writable: true, revision, value: { members, associationMode: false } };
+      const form = {
+        getSnapshot: () => snap,
+        subscribe: (fn) => { listener = fn; return () => { listener = null; }; },
+        mutate: async (ops, expected) => {
+          if (expected !== snap.revision) return false;
+          const value = JSON.parse(JSON.stringify(snap.value));
+          for (const op of ops) {
+            if (!op || op.op !== 'set' || !Array.isArray(op.path) || op.path.length === 0) return false;
+            let host = value;
+            for (let i = 0; i < op.path.length - 1; i++) host = host === null || host === undefined ? undefined : host[op.path[i]];
+            if (host === null || typeof host !== 'object') return false;
+            host[op.path[op.path.length - 1]] = op.value;
+          }
+          snap = { ...snap, revision: snap.revision + 1, value };
+          if (listener) listener();
+          return true;
+        },
+      };
+      return { form, emit: (next) => { snap = next; if (listener) listener(); }, get: () => snap };
+    };
+    const customRow = { key: 'custom1', name: '探路员', prompt: '', mode: 'custom', model: '', reasoningEffort: '' };
+    const pageProps = { useSessions: (select) => select(list03), useSessionStatus: (select) => select(new Map()), t: (key) => client.zh[key] || key };
+    const openSettings = () => {
+      persistentRefs = { cursor: 0, slots: [] };
+      resetHookCursor();
+      const render = () => { resetHookCursor(); return elements(client.CabinetPage(pageProps)); };
+      let tree = render();
+      tree.find((node) => node.props?.['data-cabinet-conversation-settings'] !== undefined).props.onClick();
+      return { render, get tree() { return render(); } };
+    };
+
+    // ①在途上传：解码挂起 → 关模态（列表 dirty，走 cancelModal 快照分支）→ resolve 不回写。
+    {
+      const f = makeForm([customRow], 21);
+      client.setMemberWriter(f.form);
+      client.setMemberConfig(f.get().value);
+      const views = openSettings();
+      let tree = views.render();
+      tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.onChange({ target: { checked: true } });
+      tree = views.render();
+      assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'upload-cancel: the list is dirty before the modal opens');
+      tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+      tree = views.render();
+      assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'upload-cancel: the custom modal opens');
+      const fileInput = tree.find((node) => node.props?.type === 'file');
+      assert.ok(fileInput, 'upload-cancel: the avatar file input renders');
+      let release;
+      bitmapGate.impl = () => new Promise((resolve) => { release = resolve; });
+      fileInput.props.onChange({ target: { files: [{ type: 'image/png', size: 2048 }], value: '' } });
+      tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+      tree = views.render();
+      release({ width: 96, height: 96, close() {} });
+      await tick();
+      await tick();
+      tree = views.render();
+      tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+      tree = views.render();
+      const decodeCopy = client.zh['member.error.decode'] || '';
+      const rendered = JSON.stringify(tree);
+      assert.ok(decodeCopy !== '' && !rendered.includes(decodeCopy), 'upload-cancel: the cancelled decode writes no error back into the restored draft');
+      // The harness has no canvas, so normalizeAvatarFile resolves with the decode
+      // error — that error field is exactly what an un-invalidated upload would
+      // write back (the url branch is unreachable here and not asserted).
+      tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+      bitmapGate.impl = () => Promise.reject(new Error('createImageBitmap unavailable'));
+      client.setMemberWriter(null);
+      client.setMemberConfig({ members: [] });
+      persistentRefs = null;
+    }
+
+    // ②模态 Save 后关闭：快照 revision 已过期，不得回滚保存结果、不得重新置 dirty。
+    {
+      const f = makeForm([customRow], 31);
+      client.setMemberWriter(f.form);
+      client.setMemberConfig(f.get().value);
+      const views = openSettings();
+      let tree = views.render();
+      tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.onChange({ target: { checked: true } });
+      tree = views.render();
+      assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'modal-save: the list edit is dirty');
+      tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+      tree = views.render();
+      const nameInput = tree.find((node) => node.props?.placeholder === (client.zh['member.name.placeholder'] || ''));
+      assert.ok(nameInput, 'modal-save: the runtime-name input renders');
+      nameInput.props.onChange({ target: { value: '探路员B' } });
+      tree = views.render();
+      const modalSave = tree.find((node) => node.props?.['data-cabinet-member-save'] !== undefined);
+      assert.ok(modalSave && modalSave.props.disabled === false, 'modal-save: the modal save button is enabled');
+      modalSave.props.onClick();
+      await tick();
+      await tick();
+      assert.equal(f.get().revision, 32, 'modal-save: the form revision advanced, got ' + f.get().revision);
+      tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+      tree = views.render();
+      const row = tree.find((node) => node.props?.['data-cabinet-member-row'] === 'custom1');
+      assert.ok(row !== undefined && JSON.stringify(row).includes('探路员B'), 'modal-save: closing keeps the saved display name (no rollback)');
+      assert.ok(!tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'modal-save: closing does not re-dirty the list');
+      assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, true, 'modal-save: the association edit saved by the modal save stays on');
+      client.setMemberWriter(null);
+      client.setMemberConfig({ members: [] });
+      persistentRefs = null;
+    }
   }
 
   // 第七批 B/C：成员消息全部可见 + 气泡配色与间距。

@@ -322,6 +322,10 @@ function memberEntries(config) {
 		// would be silently unreachable.
 		if (MEMBER_KEYS.includes(name) || (name !== '' && bureauOf(name).key !== '')) continue;
 		if (!isValidMemberKey(key) || entries.has(key) || (name !== '' && seenNames.has(name.toLowerCase()))) continue;
+		// A custom row must carry its display name: the settings editor treats the
+		// name as required, so an empty one here would be a hand-edited config
+		// bypassing that check (audit LOW).
+		if (name === '') continue;
 		// A custom row without an explicit mode is inert unless it carries a
 		// prompt: an unlabelled row still renders its own prompt, exactly like
 		// mode:'' on a built-in member.
