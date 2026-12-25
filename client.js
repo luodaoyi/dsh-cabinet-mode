@@ -2644,6 +2644,18 @@ window.__ModuleLoader__.load({
 			// AVATARS has no tongzheng key, so this office keeps the neutral portrait.
 			if (bureau.key === 'tongzheng') return memberConfig.avatars.get('tongzheng') || AVATARS.neutral;
 			if (bureau.matched && AVATARS[bureau.key]) return memberConfig.avatars.get(bureau.key) || AVATARS[bureau.key];
+			// A custom (or renamed) member's portrait is keyed by its config key, but
+			// the panel and native roster only ever hand us the display name — map it
+			// back so an uploaded avatar is not silently dropped (audit LOW).
+			const label = typeof name === 'string' ? name.trim() : '';
+			if (label !== '') {
+				for (const [key, configured] of memberConfig.names) {
+					const configuredLabel = typeof configured === 'string' ? configured.trim() : '';
+					if (configuredLabel === '' || configuredLabel !== label) continue;
+					const avatar = memberConfig.avatars.get(key);
+					if (avatar) return avatar;
+				}
+			}
 			return neutralAvatar();
 		}
 		function isPlaceholder(name) {
@@ -2710,6 +2722,9 @@ window.__ModuleLoader__.load({
 		const MEMBER_EFFORT_PATTERN = /^[A-Za-z0-9_.:-]{1,40}$/;
 		let memberConfig = { names: new Map(), prompts: new Map(), modes: new Map(), models: new Map(), avatars: new Map(), efforts: new Map(), customKeys: [], associationMode: false };
 		let memberWriter = null;
+		/** Bind the shared config form the member editor writes through.
+		 *  Called by the settings-channel inject() below; exported for tests. */
+		function setMemberWriter(form) { memberWriter = form; }
 		/** Host remote handle for the model catalog; null degrades the picker to text. */
 		let memberRemote = null;
 		/** 0.3.0-rc.2 `remote.models` namespace handle (catalog lives here now). */
@@ -6770,7 +6785,9 @@ return {
 
 		function memberAvatarOf(key, overrides) {
 			if (key === 'tongzheng') return AVATARS.neutral;
-			return overrides ? (overrides[key] || AVATARS[key]) : (memberConfig.avatars.get(key) || AVATARS[key]);
+			// Custom keys have no builtin portrait: fall back to the neutral face so
+			// a fresh row never renders <img src=undefined> (audit LOW).
+			return (overrides ? (overrides[key] || AVATARS[key]) : (memberConfig.avatars.get(key) || AVATARS[key])) || AVATARS.neutral;
 		}
 
 		function createMemberEditor(form, notify) {
@@ -7586,12 +7603,21 @@ return {
 				? projections[leadId].values
 				: (leadId !== selected ? teamValues : undefined);
 			const members = cabinetRosterMembers(team, rosterValues, leadId);
-			const memberFor = (key) => members.find((member) => member !== null && typeof member === 'object' && (member.key === key || member.name === key || (key === 'lead' && member.role === 'lead')));
+			const memberFor = (key) => {
+				const direct = members.find((member) => member !== null && typeof member === 'object' && (member.key === key || member.name === key || (key === 'lead' && member.role === 'lead')));
+				if (direct !== undefined) return direct;
+				// 0.3 subagentCatalog entries carry the runtime name only — never the
+				// configured key — so a custom member (display name ≠ key) resolves
+				// through memberConfig. Built-in keys keep their original matching.
+				const display = typeof key === 'string' && key !== '' ? String(memberConfig.names.get(key) || '').trim() : '';
+				if (display === '') return undefined;
+				return members.find((member) => member !== null && typeof member === 'object' && typeof member.name === 'string' && member.name.trim() === display);
+			};
 			// Current pick per member card, read from the modelSelection projection of
 			// that member's own session — never from the catalog default.
 			const selectionOf = (key) => {
 				const member = memberFor(key);
-				const id = member !== undefined && typeof member.id === 'string' ? member.id : '';
+					const id = member !== undefined && typeof member.id === 'string' ? member.id : '';
 				return id === '' ? { next: '', last: '' } : modelSelectionOf(projections, id);
 			};
 			// Context window for the settings modal, read from the same member
@@ -8829,9 +8855,9 @@ return {
 					};
 					sync();
 					const unsubscribe = form.subscribe(sync);
-					return () => { unsubscribe(); if (memberWriter === form) { memberWriter = null; setMemberConfig(undefined); } };
+					return () => { unsubscribe(); if (memberWriter === form) { setMemberWriter(null); setMemberConfig(undefined); } };
 				}, 'cabinet-member: settings mirror');
-				memberWriter = form;
+				setMemberWriter(form);
 				// The member editor moved to the standalone 内阁 page (left column);
 				// the settings shell keeps no second entry for it. The configForms
 				// mirror above stays, because the page reads the same namespace.

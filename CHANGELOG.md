@@ -8,12 +8,17 @@ All notable changes to this project are documented in this file.
 - Rework the cabinet settings page from five tabs into a single member list plus one modal per member (Esc, backdrop, close and cancel all route through one `closeEditor()` that discards the in-progress draft first), and extend the member contract to 20 rows with custom keys, per-member `reasoningEffort` and per-custom-member avatars. The model catalog now reads `remote.models.catalog()` (DSH 0.3.0-rc.2) and falls back to `remote.session.modelCatalog()` on older hosts.
 
 ### Fixed
+- Resolve a custom member in the settings page by its configured display name: `memberFor` keeps its original key/name/lead matching and falls back to `memberConfig.names` for a key the 0.3 `subagentCatalog` never carries (the catalog holds the runtime name only), so `selectionOf`/`projectionOf` show the current model and context window on custom rows too.
+- Drop a stale per-member effort when the configured `reasoningEffort` is cleared: an explicit override without an effort no longer keeps the previous override's token on an unchanged route — `syncSelection` restores the native baseline effort when the route still matches it, otherwise falls back to the model default, and keeps `current` only when it still equals the native selection or carries no effort. The deployment-default-vs-native-high rule on `fromDefaults` is unchanged.
+- Never render `<img src=undefined>` for a fresh custom member row: `memberAvatarOf` falls back to the neutral portrait on both the upload and config paths when neither the draft nor a builtin key has an image.
+- Use a custom (or renamed) member's uploaded avatar in the panel and the native roster: `avatarFor` maps the display name back to its config key through `memberConfig.names` before falling back to the neutral portrait.
 - Keep the native effort on an unchanged route when the route only fell back to the deployment default (`attachMemberModel` legacy and prepared paths): a default of `low` no longer overwrites a native `high` — only an explicit per-member effort may. This is the CI failure in `scripts/test-model-selection.cjs` on DSH 0.2.1-rc.5.
 - Persist a custom member's uploaded avatar: `editor.upload` now writes `entry.avatar` as well as the top-level avatar field, so the image survives Save.
 - Always render the effort picker, including when the selected model publishes no efforts: a residual `reasoningEffort` stays visible as an option and can be cleared to follow the model default (Save then omits the field).
 - Ignore Esc while no member modal is open (the document listener reads the live key through a ref).
 
 ### Tests
+- Add a 0.3 custom-member settings case (display name ≠ config key, `subagentCatalog` runtime name) to `scripts/test-client.mjs`, backed by a `setMemberWriter` seam that binds the shared config form the member editor writes through, and a cleared-effort case to `scripts/test-custom-members.mjs` (116 → 118 cases) that pins the stale-token drop; the illegal-effort expectation there now matches the audit behaviour (an effort-less override drops the previous token instead of keeping it).
 - Drive the four modal close entries through the rendered component in `scripts/test-model-picker.mjs`, add a residual-effort clear case, replace the always-true hook-count assertion in `scripts/test-custom-members.mjs` with a registration spy that must reach zero after `off()`, and pin the deployment-default effort fallback in `scripts/test-model-routing.mjs`.
 ## [0.10.3] - 2026-12-24
 

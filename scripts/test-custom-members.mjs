@@ -244,10 +244,11 @@ if (hostAvailable) {
 	await step({ provider: 'p', model: 'edu', reasoningEffort: 'low' }, ok('effort-only change reaches prepareCall'));
 	assert.equal(calls, 2);
 
-	// Illegal effort: clampEffort drops it, so the route behaves exactly like a
-	// route with no effort — the native effort on the same route is preserved.
+	// Illegal effort: clampEffort drops it, so the override carries no effort —
+	// the stale token the previous override left on the route must not survive
+	// (audit MEDIUM: a cleared effort behaves exactly like this).
 	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'bad effort' }];
-	await step({ provider: 'p', model: 'edu', reasoningEffort: 'low' }, ok('illegal effort falls back to the same-route native effort'));
+	await step({ provider: 'p', model: 'edu' }, ok('illegal effort drops the stale override token'));
 	assert.equal(calls, 3);
 
 	// No member override at all: the native selection stays untouched.
@@ -278,6 +279,16 @@ if (hostAvailable) {
 	agent.dispatch.emit('agent/status', { status: 'running' });
 	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial', reasoningEffort: 'high' }, ok('deployment default on the same route keeps the native high'));
 	assert.equal(routeMemory.has(agent.id), false, ok('dropping the member model clears the ownership record'));
+
+	// Audit MEDIUM: an explicit override whose effort is then cleared must not
+	// keep selecting the stale override effort on the same route.
+	defaults = { provider: 'default', model: 'model', reasoningEffort: 'medium' };
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu', reasoningEffort: 'high' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'p', model: 'edu', reasoningEffort: 'high' }, ok('explicit member effort applies on its own route'));
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'p/edu' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'p', model: 'edu' }, ok('cleared member effort drops the stale override token'));
 
 	// Put the harness back where the stranger check below expects it: native
 	// selection on the restored deployment default, no ownership record.

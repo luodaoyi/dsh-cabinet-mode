@@ -1098,9 +1098,27 @@ function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, se
 		// unchanged route it returns `current` untouched, so a default of low
 		// never overwrites the native high (CI: official model APIs 0.2.1-rc.5).
 		const fromDefaults = !override && key !== undefined;
-		const selection = (override || key !== undefined) && sameRoute(desired, current) && (desired.reasoningEffort === undefined || fromDefaults) ? current : {
+		// An explicit override whose effort was just cleared must not keep the
+		// effort the previous override left on `current`: that stale token would
+		// keep being selected forever (audit MEDIUM). Restore the native baseline
+		// effort when the route still matches it, otherwise fall back to the model
+		// default — while `current` itself is kept only when it still equals the
+		// native selection or carries no effort at all. The fromDefaults branch
+		// above is untouched, so a deployment default never overwrites the native
+		// high on an unchanged route (CI: official model APIs 0.2.1-rc.5).
+		const baseline = previous !== null && previous !== undefined && validRoute(previous.baseline) ? previous.baseline : undefined;
+		const currentIsNative = baseline !== undefined && sameSelection(current, baseline);
+		const staleEffort = override !== undefined && override !== null && override !== false
+			&& desired.reasoningEffort === undefined && !currentIsNative
+			&& typeof current.reasoningEffort === 'string' && current.reasoningEffort !== '';
+		const restoredEffort = staleEffort && baseline !== undefined && sameRoute(desired, baseline)
+			&& typeof baseline.reasoningEffort === 'string' && baseline.reasoningEffort !== '' ? baseline.reasoningEffort : undefined;
+		const keepCurrent = (override || key !== undefined) && sameRoute(desired, current) && (desired.reasoningEffort === undefined || fromDefaults) && !staleEffort;
+		const selection = keepCurrent ? current : {
 			provider: desired.provider, model: desired.model,
-			...(desired.reasoningEffort === undefined ? {} : { reasoningEffort: desired.reasoningEffort })
+			...(desired.reasoningEffort === undefined
+				? (restoredEffort === undefined ? {} : { reasoningEffort: restoredEffort })
+				: { reasoningEffort: desired.reasoningEffort })
 		};
 		if (override) {
 			const value = { baseline: previous && sameSelection(current, previous.override) ? previous.baseline : current, override: selection };

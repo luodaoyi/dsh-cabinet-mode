@@ -93,7 +93,7 @@ const PAGE_NOW = Date.now();
 // ageOf 保序：原值越大 ⇒ 时间越新，且所有映射结果都落在最近 ~12 天内
 // （小于 30 天窗口，不会触发新鲜度过滤），既有排序断言的语义不变。
 const ageOf = (value) => PAGE_NOW - (1000000 - value);
-const exportList = 'return { inject, apply, avatarFor, displayName, chatBubbleName, chatBubbleNames, bureauOf, CabinetPanel, MemberCard, MemberDispatch, TaskLine, buildConnectorPaths, zh, en, BUREAUX, AVATARS, setMemberConfig, memberLabel, configuredAvatar, configuredPrompt, factoryPromptFor, DEFAULT_MEMBER_PROMPTS, DEFAULT_LEAD_PROMPT, CabinetMemberSettings, MemoryPluginCard, memoryPluginInstalledOf, formatTokenCount, formatElapsed, tokenTotalOf, usageFor, planProjectionRequests, teamUsageOf, groupChatFold, markdownBlocksOf, markdownBlocksCached, inlineMarkdownTokens, markdownLinkHref, modelOptionsOf, modelCatalogNotice, modelSelectionOf, cabinetSessionChoices, cabinetSessionFilters, cabinetSessionGroups, defaultCabinetSession, CabinetMarkdown, CabinetPage, CabinetPanelIcon, GroupChatRow, STYLE_CSS, cabinetGroupMemberStates, mergeGroupChat, cabinetChatViewRows, chatStampNeeded, nearChatBottom, scrollChatToBottom, scrollFollowingTail, cabinetScopeRows, openCabinetSession };';
+const exportList = 'return { inject, apply, avatarFor, displayName, chatBubbleName, chatBubbleNames, bureauOf, CabinetPanel, MemberCard, MemberDispatch, TaskLine, buildConnectorPaths, zh, en, BUREAUX, AVATARS, setMemberConfig, memberLabel, configuredAvatar, configuredPrompt, factoryPromptFor, DEFAULT_MEMBER_PROMPTS, DEFAULT_LEAD_PROMPT, CabinetMemberSettings, MemoryPluginCard, memoryPluginInstalledOf, formatTokenCount, formatElapsed, tokenTotalOf, usageFor, planProjectionRequests, teamUsageOf, groupChatFold, markdownBlocksOf, markdownBlocksCached, inlineMarkdownTokens, markdownLinkHref, modelOptionsOf, modelCatalogNotice, modelSelectionOf, cabinetSessionChoices, cabinetSessionFilters, cabinetSessionGroups, defaultCabinetSession, CabinetMarkdown, CabinetPage, CabinetPanelIcon, GroupChatRow, STYLE_CSS, cabinetGroupMemberStates, mergeGroupChat, cabinetChatViewRows, chatStampNeeded, nearChatBottom, scrollChatToBottom, scrollFollowingTail, cabinetScopeRows, openCabinetSession, setMemberWriter };';
 runInNewContext(source.replace(exportPoint, exportList), {
   setTimeout: (fn, ms) => setTimeout(fn, ms === 120000 ? 20 : ms), clearTimeout,
   Date: RealmDate,
@@ -3921,6 +3921,28 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
   };
   const out02 = await openSettingsFor(list02, 'works');
   assert.ok(out02.current.includes('native/default'), '0.2: legacy member ids still resolve, got "' + out02.current + '"');
+  // 自定义成员：显示名（探路员）≠配置 key（custom1），0.3 catalog 只带运行时名。
+  // 没有 memberConfig 显示名解析时 selectionOf/projectionOf 拿不到 id（审计 MEDIUM）。
+  const customForm = {
+    getSnapshot: () => ({ status: 'ready', writable: true, revision: 7, value: { members: [{ key: 'custom1', name: '探路员', prompt: '', mode: 'custom', model: '', reasoningEffort: '' }] } }),
+    subscribe: () => () => {},
+  };
+  client.setMemberWriter(customForm);
+  client.setMemberConfig(customForm.getSnapshot().value);
+  const listCustom = {
+    ids: ['s-c'],
+    byId: { 's-c': { title: '自定义成员会话', updatedAt: ageOf(58) } },
+    projectionsBySession: {
+      's-c': { values: { agentTeam: { members: [], tasks: [] }, subagentCatalog: [{ id: 'm-hanlin', name: 'hanlin' }, { id: 'm-tan', name: '探路员' }] } },
+      'm-hanlin': { values: { modelSelection: { next: { provider: 'p', model: 'edu' } } } },
+      'm-tan': { values: { modelSelection: { next: { provider: 'p', model: 'tan' } }, contextPressure: { contextWindow: 65536 } } },
+    },
+  };
+  const outCustom = await openSettingsFor(listCustom, 'custom1');
+  assert.ok(outCustom.current.includes('p/tan'), 'custom member: selectionOf resolves the configured display name, got "' + outCustom.current + '"');
+  assert.ok(outCustom.window !== '' && outCustom.window !== (client.zh['member.context.unknown'] || ''), 'custom member: projectionOf resolves the configured display name, got "' + outCustom.window + '"');
+  client.setMemberWriter(null);
+  client.setMemberConfig({ members: [] });
 
   // 第七批 B/C：成员消息全部可见 + 气泡配色与间距。
   {
