@@ -1107,13 +1107,30 @@ function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, se
 		// above is untouched, so a deployment default never overwrites the native
 		// high on an unchanged route (CI: official model APIs 0.2.1-rc.5).
 		const baseline = previous !== null && previous !== undefined && validRoute(previous.baseline) ? previous.baseline : undefined;
-		const currentIsNative = baseline !== undefined && sameSelection(current, baseline);
+		// Stale only when `current` IS the previous override's own selection and
+		// that override carried the effort: an effort-less override may sit on top
+		// of a native effort picked after it was installed (prepared rc.2 leg
+		// keeps {native,initial,high}); clearing that native effort is wrong.
+		const previousOverride = previous !== null && previous !== undefined && previous.override ? previous.override : undefined;
 		const staleEffort = override !== undefined && override !== null && override !== false
-			&& desired.reasoningEffort === undefined && !currentIsNative
+			&& desired.reasoningEffort === undefined
+			&& previousOverride !== undefined && typeof previousOverride.reasoningEffort === 'string' && previousOverride.reasoningEffort !== ''
+			&& sameSelection(current, previousOverride)
 			&& typeof current.reasoningEffort === 'string' && current.reasoningEffort !== '';
 		const restoredEffort = staleEffort && baseline !== undefined && sameRoute(desired, baseline)
 			&& typeof baseline.reasoningEffort === 'string' && baseline.reasoningEffort !== '' ? baseline.reasoningEffort : undefined;
-		const keepCurrent = (override || key !== undefined) && sameRoute(desired, current) && (desired.reasoningEffort === undefined || fromDefaults) && !staleEffort;
+		// Removing the member override is its own branch: when the removed
+		// override sat on the baseline route, `current` is that override's
+		// leftover selection and reusing it would keep its effort forever
+		// (audit MEDIUM) — fall back to `desired` (deployment default or native
+		// baseline). Off-baseline routes keep `current`: there the current
+		// selection is the native state the CI rule protects (0.2.1-rc.5: a
+		// deployment default never overwrites a native high), and the audit's
+		// own regression (native/default 同路, native low, override high) is
+		// exactly the on-baseline case this drops.
+		const removedOverride = !override && previousOverride !== undefined
+			&& baseline !== undefined && sameRoute(current, baseline);
+		const keepCurrent = (override || key !== undefined) && sameRoute(desired, current) && (desired.reasoningEffort === undefined || fromDefaults) && !staleEffort && !removedOverride;
 		const selection = keepCurrent ? current : {
 			provider: desired.provider, model: desired.model,
 			...(desired.reasoningEffort === undefined

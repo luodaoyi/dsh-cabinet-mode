@@ -3944,6 +3944,84 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
   client.setMemberWriter(null);
   client.setMemberConfig({ members: [] });
 
+  // 场景 d（HOLD/task-7）：模态取消走 cancelModal——列表未保存改动保留、模态改动
+  // 丢弃、不误提交；干净列表时取消仍全量 adopt（丢弃新增自定义行）。另含 MEDIUM1：
+  // 外部同步删掉模态正在编辑的成员时，渲染不崩（promptOf 容错）且模态自动关闭。
+  {
+    const flushEffects = () => {
+      const queued = recordedEffects.splice(0, recordedEffects.length);
+      for (const entry of queued) entry.fn();
+    };
+    const liveForm = (() => {
+      let listener = null;
+      let snap = { status: 'ready', writable: true, revision: 11, value: { members: [{ key: 'custom1', name: '探路员', prompt: '', mode: 'custom', model: '', reasoningEffort: '' }], associationMode: false } };
+      return {
+        getSnapshot: () => snap,
+        subscribe: (fn) => { listener = fn; return () => { listener = null; }; },
+        emit: (next) => { snap = next; if (listener) listener(); },
+      };
+    })();
+    client.setMemberWriter(liveForm);
+    client.setMemberConfig(liveForm.getSnapshot().value);
+    persistentRefs = { cursor: 0, slots: [] };
+    resetHookCursor();
+    const pageProps = { useSessions: (select) => select(list03), useSessionStatus: (select) => select(new Map()), t: (key) => client.zh[key] || key };
+    const render = () => { resetHookCursor(); return elements(client.CabinetPage(pageProps)); };
+    let tree = render();
+    tree.find((node) => node.props?.['data-cabinet-conversation-settings'] !== undefined).props.onClick();
+    tree = render();
+    // 列表改动：关联开关打开 → dirty、保存栏出现。
+    const sw = tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined);
+    assert.ok(sw, 'd: the association switch renders');
+    sw.props.onChange({ target: { checked: true } });
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'd: the list edit turns the save bar on');
+    assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, true, 'd: the association draft is on');
+    // 打开首辅模态改显示名（模态内改动，未保存）。
+    tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'lead').props.onClick();
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'lead'), 'd: the lead modal opens');
+    const nameInput = tree.find((node) => node.props?.placeholder === (client.zh['member.name.placeholder'] || ''));
+    assert.ok(nameInput, 'd: the runtime-name input renders inside the modal');
+    nameInput.props.onChange({ target: { value: '首辅改' } });
+    tree = render();
+    // 模态取消：模态改动丢弃、列表改动保留、不误提交。
+    tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'lead'), 'd: cancel closes the modal');
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'd: cancel keeps the unsaved list edit (save bar still on)');
+    assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, true, 'd: cancel keeps the association draft');
+    const leadRow = tree.find((node) => node.props?.['data-cabinet-member-row'] === 'lead');
+    assert.ok(leadRow !== undefined && !JSON.stringify(leadRow).includes('首辅改'), 'd: cancel discards the modal display-name edit (nothing submitted)');
+    // 列表取消仍全量 adopt：回到保存态。
+    tree.find((node) => node.props?.['data-cabinet-list-cancel'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'd: the list cancel returns to the saved state');
+    assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, false, 'd: the list cancel restores the saved association value');
+    // 干净态新增自定义行（custom1 已在表单里 → 新行是 custom2），模态取消 → 新行丢弃。
+    tree.find((node) => node.props?.['data-cabinet-member-add'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom2'), 'd: adding a custom row opens its modal');
+    tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-member-row'] === 'custom2'), 'd: cancelling from a clean list drops the freshly added custom row (legacy cancel)');
+    // MEDIUM1：打开 custom1 模态 → 外部同步删掉该成员 → 渲染不崩、模态自动关闭。
+    tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'd: the custom1 modal opens');
+    flushEffects(); // editor.connect(): 订阅表单，后续 emit 触发 sync/adopt
+    liveForm.emit({ status: 'ready', writable: true, revision: 12, value: { members: [], associationMode: false } });
+    client.setMemberConfig({ members: [] });
+    tree = render(); // promptOf 容错：缺项渲染不抛
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'medium1: rendering with the edited member removed does not crash');
+    flushEffects(); // 关闭 effect：editingKey 已不在 draft → 关模态
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'medium1: the modal closes once the member disappears from the draft');
+    client.setMemberWriter(null);
+    client.setMemberConfig({ members: [] });
+    persistentRefs = null;
+  }
+
   // 第七批 B/C：成员消息全部可见 + 气泡配色与间距。
   {
     const tt = (key) => client.zh[key] || key;

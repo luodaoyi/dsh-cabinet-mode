@@ -6786,8 +6786,13 @@ return {
 		function memberAvatarOf(key, overrides) {
 			if (key === 'tongzheng') return AVATARS.neutral;
 			// Custom keys have no builtin portrait: fall back to the neutral face so
-			// a fresh row never renders <img src=undefined> (audit LOW).
-			return (overrides ? (overrides[key] || AVATARS[key]) : (memberConfig.avatars.get(key) || AVATARS[key])) || AVATARS.neutral;
+			// a fresh row never renders <img src=undefined> (audit LOW). AVATARS is
+			// a plain object, so `AVATARS[key]` must be own-property checked —
+			// `key='constructor'` would otherwise return Object (truthy) and skip
+			// the neutral fallback (audit P3).
+			const own = (obj) => (obj !== null && typeof obj === 'object' && Object.hasOwn(obj, key)) ? obj[key] : undefined;
+			const custom = overrides !== undefined && overrides !== null && overrides !== false ? own(overrides) : memberConfig.avatars.get(key);
+			return (custom || own(AVATARS)) || AVATARS.neutral;
 		}
 
 		function createMemberEditor(form, notify) {
@@ -6880,6 +6885,23 @@ return {
       state.draft = { ...state.draft }; state.avatars = { ...state.avatars }; state.errors = {}; changed();
     },
     cancel() { if (!active || state.busy) return; adopt(form?.getSnapshot()); state.status = ''; emit(); },
+    /** Modal cancel: restore the state captured when the modal opened instead of
+     *  adopting the form snapshot, so unsaved list edits survive. A clean
+     *  snapshot (modal opened from an untouched list) keeps the legacy cancel
+     *  semantics: full adopt, dropping a freshly added custom row. */
+    cancelModal(snapshot) {
+      if (!active || state.busy) return;
+      if (!snapshot || snapshot.dirty !== true) { this.cancel(); return; }
+      state.draft = { ...snapshot.draft };
+      state.avatars = { ...snapshot.avatars };
+      state.errors = { ...snapshot.errors };
+      state.associationMode = snapshot.associationMode;
+      state.dirty = true;
+      state.revision = snapshot.revision;
+      state.conflict = snapshot.conflict;
+      state.status = snapshot.status;
+      emit();
+    },
     async save() {
       if (!editable() || !state.dirty) return false;
       const keys = Object.keys(state.draft);
@@ -7930,6 +7952,11 @@ return {
             // first render's stale ''.
             const editingRef = React.useRef('');
             editingRef.current = editingKey;
+            // Editor state as it was when the modal opened. closeEditor restores
+            // it instead of adopting the form snapshot whenever the list had
+            // unsaved edits, so cancelling the modal never takes unrelated list
+            // changes (e.g. the association switch) down with it.
+            const modalSnapshotRef = React.useRef(null);
             const editorRef = React.useRef(null);
             if (!editorRef.current) editorRef.current = createMemberEditor(memberWriter, () => redraw(n => n + 1));
             const editor = editorRef.current;
@@ -7941,7 +7968,20 @@ return {
             // config. `editor.cancel()` is a no-op while busy — the existing
             // semantic — and restores the form snapshot, which also drops a
             // freshly added, never-saved custom row.
-            const closeEditor = () => { editor.cancel(); setEditingKey(''); };
+            const captureEditorState = () => {
+              const state = editor.state;
+              return {
+                draft: { ...state.draft }, avatars: { ...state.avatars }, errors: { ...state.errors },
+                associationMode: state.associationMode, dirty: state.dirty,
+                revision: state.revision, conflict: state.conflict, status: state.status
+              };
+            };
+            // Cancel drops the modal's own edits: with a dirty list the snapshot
+            // taken at open time comes back (list edits stay, modal edits go);
+            // with a clean list the legacy full cancel runs, which is what still
+            // discards a freshly added, never-saved custom row. The list-level
+            // 取消 button keeps calling editor.cancel() directly.
+            const closeEditor = () => { editor.cancelModal(modalSnapshotRef.current); modalSnapshotRef.current = null; setEditingKey(''); };
             // Esc closes the modal. The listener lives in an effect so the
             // document handler is added once per mount and removed on unmount —
             // no leak, and the modal state itself stays a plain useState.
@@ -7995,10 +8035,22 @@ return {
               editor.reset();
               if (editingKey !== '' && !Object.hasOwn(editor.state.draft, editingKey)) setEditingKey('');
             };
+            // Same guard for the path reset* cannot see: editor.sync() adopts an
+            // external form snapshot that no longer contains the open member.
+            // Runs after render (promptOf above tolerates the missing row), so a
+            // delete from another window closes the modal instead of leaving a
+            // stub for a member that no longer exists.
+            React.useEffect(() => {
+              if (editingKey !== '' && !Object.hasOwn(draft, editingKey)) setEditingKey('');
+            }, [draft, editingKey]);
 			const promptOf = (key) => {
-				const mode = draft[key].mode;
+				// An external settings sync may adopt the form and drop the member
+				// this modal renders (audit MEDIUM): the row can be gone a render
+				// before the close effect below runs, so read defensively.
+				const row = draft[key] || { mode: '', prompt: '' };
+				const mode = row.mode;
 				if (mode === 'off') return '';
-				const base = mode === 'custom' ? draft[key].prompt : factoryPromptFor(key);
+				const base = mode === 'custom' ? row.prompt : factoryPromptFor(key);
 				return base;
 			};
 			const inputStyle = { width: '100%', boxSizing: 'border-box', fontSize: 13, color: INK, background: 'transparent', border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.4))', borderRadius: 6, padding: '6px 8px' };
@@ -8019,15 +8071,16 @@ return {
 				// (contextPressure.contextWindow). Absent projection or absent
 				// window = 「未知」, never invented.
 				const projectionWindow = (function () {
-					try {
-						const fn = props?.projectionOf;
-						if (typeof fn !== 'function') return undefined;
-						const values = fn(key);
-						const window = values && values.contextPressure && typeof values.contextPressure.contextWindow === 'number'
-							&& Number.isFinite(values.contextPressure.contextWindow) && values.contextPressure.contextWindow > 0
-							? values.contextPressure.contextWindow : undefined;
-						return window;
-					} catch { return undefined; }
+					// No try/catch: a throwing projectionOf must surface as a real
+					// failure, not a silent 「未知」 (audit LOW, checklist ⑤). The
+					// function/property guards below keep the absent-projection case.
+					const fn = props?.projectionOf;
+					if (typeof fn !== 'function') return undefined;
+					const values = fn(key);
+					const window = values && values.contextPressure && typeof values.contextPressure.contextWindow === 'number'
+						&& Number.isFinite(values.contextPressure.contextWindow) && values.contextPressure.contextWindow > 0
+						? values.contextPressure.contextWindow : undefined;
+					return window;
 				}());
 				const notice = modelCatalogNotice(modelCatalog, t);
 				const manual = modelCatalog !== undefined && modelOptions.length === 0;
@@ -8220,7 +8273,7 @@ return {
 						type: 'button',
 						'data-cabinet-member-edit': key,
 						style: { fontSize: 11, cursor: 'pointer' },
-						onClick: () => setEditingKey(key)
+						onClick: () => { modalSnapshotRef.current = captureEditorState(); setEditingKey(key); }
 					}, t('member.edit'))
 				]);
 			});
@@ -8274,7 +8327,8 @@ return {
 							const probe = 'custom' + i;
 							if (!(probe in draft)) candidate = probe;
 						}
-						if (candidate !== '' && editor.add(candidate)) setEditingKey(candidate);
+						const snapshot = captureEditorState();
+						if (candidate !== '' && editor.add(candidate)) { modalSnapshotRef.current = snapshot; setEditingKey(candidate); }
 					},
 					style: { fontSize: 11, cursor: 'pointer', marginTop: 2 }
 				}, t('member.add')),

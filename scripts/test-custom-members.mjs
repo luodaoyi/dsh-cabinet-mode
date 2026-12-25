@@ -290,6 +290,20 @@ if (hostAvailable) {
 	agent.dispatch.emit('agent/status', { status: 'running' });
 	assert.deepEqual(agent.model.current(), { provider: 'p', model: 'edu' }, ok('cleared member effort drops the stale override token'));
 
+	// Audit MEDIUM (override removal): the override sat on the baseline route and
+	// raised native low -> high; dropping the member model must restore the
+	// deployment default (same route, low), not keep the removed token. Off the
+	// baseline route the CI rule below still keeps the native high untouched.
+	defaults = { provider: 'native', model: 'initial', reasoningEffort: 'low' };
+	agent.model.select({ provider: 'native', model: 'initial', reasoningEffort: 'low' });
+	routeMemory.delete(agent.id);
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'native/initial', reasoningEffort: 'high' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial', reasoningEffort: 'high' }, ok('override on the baseline route raises the effort'));
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial', reasoningEffort: 'low' }, ok('removing an on-baseline override restores the deployment default instead of its leftover effort'));
+
 	// Put the harness back where the stranger check below expects it: native
 	// selection on the restored deployment default, no ownership record.
 	defaults = { provider: 'default', model: 'model' };
