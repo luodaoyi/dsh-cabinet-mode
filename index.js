@@ -1132,8 +1132,14 @@ function attachPreparedMemberModel(ctx, config, agent, attached, routeMemory, se
 		// deployment default never overwrites a native high), and the audit's
 		// own regression (native/default 同路, native low, override high) is
 		// exactly the on-baseline case this drops.
+		// Off-baseline too: when `current` IS the removed override's own
+		// selection, it is that override's leftover — drop it unless the
+		// deployment default carries an effort of its own on the route (the
+		// CI-protected case where a default low must not overwrite the native
+		// high, tcm「deployment default on the same route keeps the native high」).
 		const removedOverride = !override && previousOverride !== undefined
-			&& baseline !== undefined && sameRoute(current, baseline);
+			&& (baseline !== undefined && sameRoute(current, baseline)
+				|| (sameSelection(current, previousOverride) && desired.reasoningEffort === undefined));
 		const keepCurrent = (override || key !== undefined) && sameRoute(desired, current) && (desired.reasoningEffort === undefined || fromDefaults) && !staleEffort && !removedOverride;
 		const selection = keepCurrent ? current : {
 			provider: desired.provider, model: desired.model,

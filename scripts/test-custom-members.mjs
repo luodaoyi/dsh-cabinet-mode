@@ -304,6 +304,19 @@ if (hostAvailable) {
 	agent.dispatch.emit('agent/status', { status: 'running' });
 	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial', reasoningEffort: 'low' }, ok('removing an on-baseline override restores the deployment default instead of its leftover effort'));
 
+	// Audit (off-baseline removal): the override sat away from the baseline and
+	// carried an effort; with the model dropped and a same-route deployment
+	// default that specifies no effort, the removed token must not survive.
+	defaults = { provider: 'native', model: 'initial' };
+	agent.model.select({ provider: 'default', model: 'model' });
+	routeMemory.delete(agent.id);
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom', model: 'native/initial', reasoningEffort: 'high' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial', reasoningEffort: 'high' }, ok('off-baseline override applies its effort'));
+	cfg.members = [{ key: 'jiaowu', name: '教务司', mode: 'custom' }];
+	agent.dispatch.emit('agent/status', { status: 'running' });
+	assert.deepEqual(agent.model.current(), { provider: 'native', model: 'initial' }, ok('removing an off-baseline override drops its leftover effort'));
+
 	// Put the harness back where the stranger check below expects it: native
 	// selection on the restored deployment default, no ownership record.
 	defaults = { provider: 'default', model: 'model' };
