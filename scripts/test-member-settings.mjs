@@ -7,7 +7,7 @@ const source=readFileSync(new URL('../client.js',import.meta.url),'utf8');
 const sandbox = {
   window:{__ModuleLoader__:{load:({factory})=>{client=factory(()=>({createElement(){}}));}}},
 };
-vm.runInNewContext(source.replace('return { inject, apply };','return { createMemberEditor, setMemberConfig, configuredPrompt, memberLabel, avatarFor, memberAvatarOf, clampMemberModel, modelOptionsOf, BUREAUX, AVATARS };'),sandbox);
+vm.runInNewContext(source.replace('return { inject, apply };','return { createMemberEditor, setMemberConfig, configuredPrompt, memberLabel, avatarFor, memberAvatarOf, clampMemberModel, modelOptionsOf, BUREAUX, AVATARS, zh, en };'),sandbox);
 function form(value, revision='1') {
   let s={value,revision,writable:value!==undefined,status:value===undefined?'loading':'ready'}; const listeners=new Set();
   const f={writes:[],getSnapshot:()=>s,subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn);},
@@ -78,6 +78,26 @@ for(const action of ['cancel','reset','close','newer']) {
   assert.equal(f.writes.length,0);
 }
 console.log('PASS async upload lifecycle: cancel, reset, unmount and newer choice reject stale decode results');
+// Audit (MEDIUM): a custom member's uploaded image must land in `entry.avatar`.
+// membersPayload reads the draft, so writing only `state.avatars` dropped the
+// picture on Save — the live config then stored an empty avatar.
+{
+  const af=form({members:[
+    {key:'lead',name:'',prompt:'',mode:'',model:''},
+    {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+  ]});
+  const ae=client.createMemberEditor(af,()=>{});const aclose=ae.connect();
+  assert.equal(ae.add('scout-7'),true,'a custom row joins the draft');
+  const uploading=ae.upload('scout-7',{type:'image/png',size:100});
+  pending.shift()(bitmap());await uploading;
+  assert.equal(ae.state.draft['scout-7'].avatar,client.AVATARS.works,'the upload lands in the custom entry avatar');
+  assert.equal(ae.state.avatars['scout-7'],client.AVATARS.works,'the preview field is updated too');
+  ae.update('scout-7',{name:'斥候'});
+  assert.equal(await ae.save(),true,'saving the custom member keeps the image');
+  assert.equal(af.getSnapshot().value.members.find(x=>x.key==='scout-7').avatar,client.AVATARS.works,'membersPayload carries the custom avatar');
+  aclose();
+}
+console.log('PASS custom-member upload: the decoded image reaches entry.avatar and survives Save');
 
 // ---- per-member model selection: schema clamp, waterfall injection, catalog ----
 // Schema validation, four samples: valid route, missing slash, wrong type, over-long.
@@ -156,3 +176,114 @@ assert.equal(sectionText(ctx,{members:[{key:'tongzheng',mode:'',prompt:''}]},age
 me.cancel();assert.notEqual(me.state.draft.works.model,'not-a-route');
 me.update('works',{model:''});assert.equal(await me.save(),true);assert.equal(mf.getSnapshot().value.members.find(x=>x.key==='works').model,'');
 console.log('PASS opaque IDs round-trip, failed providers isolated, invalid route rejects Save, cancel and clear persist');
+// --- member v1: custom keys, effort, avatar, limits -----------------------
+const customForm=form({members:[
+  {key:'lead',name:'',prompt:'',mode:'',model:''},
+  {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+  {key:'works',name:'',prompt:'',mode:'',model:''},
+  {key:'dali',name:'',prompt:'',mode:'',model:''},
+  {key:'yushi',name:'',prompt:'',mode:'',model:''},
+  {key:'tongzheng',name:'',prompt:'',mode:'',model:''},
+  {key:'scout-1',name:'斥候',prompt:'巡哨',mode:'custom',model:'local/x',reasoningEffort:'high',avatar:'data:image/png;base64,AAAA'},
+]},'1');
+const ce=client.createMemberEditor(customForm,()=>{});const cclose=ce.connect();
+assert.deepEqual(Object.keys(ce.state.draft),['lead','hanlin','works','dali','yushi','tongzheng','scout-1'],'a custom member joins the draft with its stored fields');
+assert.equal(ce.state.draft['scout-1'].reasoningEffort,'high','the stored effort survives adopt');
+assert.equal(ce.state.draft['scout-1'].avatar,'data:image/png;base64,AAAA','the custom avatar survives adopt (entry.avatar, not a top-level field)');
+// Contract limits: bad effort, empty custom name, duplicate name, over-limit.
+ce.update('scout-1',{reasoningEffort:'bad effort!'});
+assert.equal(await ce.save(),false,'an effort outside the contract rejects Save');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').reasoningEffort,'high','a rejected Save leaves the stored effort untouched');
+ce.update('scout-1',{reasoningEffort:'high',name:''});
+assert.equal(await ce.save(),false,'a custom member with no display name cannot be saved');
+ce.update('scout-1',{name:'斥候'});
+ce.update('works',{name:'斥候'});
+assert.equal(await ce.save(),false,'a display name shared by two members cannot be saved');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='works').name,'','the rejected Save leaves the colliding built-in untouched');
+ce.update('works',{name:''});
+assert.equal(await ce.save(),true,'clearing the collision makes the Save valid again');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').name,'斥候','the custom name saved once the collision was cleared');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').reasoningEffort,'high','the effort round-trips through membersPayload');
+assert.equal(customForm.getSnapshot().value.members.find(x=>x.key==='scout-1').avatar,'data:image/png;base64,AAAA','the custom avatar round-trips in entry.avatar');
+assert.equal(customForm.getSnapshot().value.members.some(x=>x.key==='scout-1'&&Object.hasOwn(x,'avatarLead')),false,'a custom member never writes a built-in avatar field');
+// add/remove: a fresh key, a limit, and a built-in that refuses removal.
+assert.equal(ce.add('scout-2'),true,'add() creates a fresh custom key');
+assert.equal(ce.state.draft['scout-2'].mode,'custom','a new custom member defaults to mode custom');
+assert.equal(ce.add('scout-1'),false,'add() refuses a key that already exists');
+assert.equal(ce.add('Lead'),false,'add() refuses a key outside the contract shape');
+assert.equal(ce.remove('lead'),false,'remove() refuses a built-in member');
+assert.equal(ce.remove('scout-2'),true,'remove() drops a custom member');
+assert.equal(Object.hasOwn(ce.state.draft,'scout-2'),false,'the removed key leaves the draft');
+cclose();
+// --- close paths: every exit discards the in-progress draft ----------------
+const closeForm=form({members:[
+  {key:'lead',name:'',prompt:'',mode:'',model:''},
+  {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+]},'1');
+const closeEditor=client.createMemberEditor(closeForm,()=>{});
+closeEditor.connect();
+// Edit lead's model, then leave through each close entry in turn. Whatever the
+// path, the abandoned edit must not survive into the live config when another
+// member is saved afterwards.
+for (const exit of ['esc','backdrop','close-button','cancel-button']) {
+  closeEditor.update('lead',{model:'prov/hijacked-'+exit});
+  assert.equal(closeEditor.state.dirty,true,'the edit marks the draft dirty');
+  closeEditor.cancel(); // what closeEditor() does in the UI before clearing editingKey
+  assert.equal(closeEditor.state.dirty,false,'the close path discards the draft');
+  assert.equal(closeEditor.state.draft.lead.model,'','the abandoned model edit is gone from the draft');
+  closeEditor.update('hanlin',{name:'other'});
+  assert.equal(await closeEditor.save(),true,'saving another member after the close succeeds');
+  assert.equal(closeForm.getSnapshot().value.members.find(x=>x.key==='lead').model,'','the live config never received the cancelled model edit');
+  assert.equal(closeForm.getSnapshot().value.members.find(x=>x.key==='hanlin').name,'other','the other member saved its own edit');
+  // Reset the second member for the next round.
+  closeEditor.update('hanlin',{name:''});
+  assert.equal(await closeEditor.save(),true,'the fixture resets between rounds');
+}
+// A freshly added, never-saved custom row must not survive a cancel either.
+assert.equal(closeEditor.add('scout-9'),true,'add() creates the row');
+closeEditor.update('scout-9',{name:'ghost'});
+closeEditor.cancel();
+assert.equal(Object.hasOwn(closeEditor.state.draft,'scout-9'),false,'cancelling drops the never-saved custom row (no ghost row)');
+closeEditor.cancel(); // the UI calls cancel() on every close entry, twice is harmless
+assert.equal(closeEditor.state.dirty,false,'repeated cancel stays clean');
+closeEditor.cancel();
+console.log('PASS close paths: Esc/backdrop/close/cancel all discard the draft; no cancelled edit reaches live config, no ghost custom row');
+// --- P2: a custom member may not claim a built-in office name or alias ----
+// The runtime always resolves the office to the built-in row, so a custom row
+// called 工部尚书 / 翰林院编修 / works-ui would be silently shadowed. Save must
+// reject it, with the new bilingual error copy, and leave the live config alone.
+const builtinForm=form({members:[
+  {key:'lead',name:'',prompt:'',mode:'',model:''},
+  {key:'hanlin',name:'',prompt:'',mode:'',model:''},
+]},'1');
+const builtinEditor=client.createMemberEditor(builtinForm,()=>{});
+builtinEditor.connect();
+for (const builtin of ['工部尚书','翰林院编修','works-ui','dali-reviewer','lead']) {
+  builtinEditor.add('scout-3');
+  builtinEditor.update('scout-3',{name:builtin});
+  assert.equal(await builtinEditor.save(),false,'a custom member named "'+builtin+'" cannot be saved');
+  assert.equal(builtinEditor.state.errors['scout-3'],'member.error.nameBuiltin','the rejection names the builtin-name error');
+  assert.equal(Object.hasOwn(builtinForm.getSnapshot().value.members.find(x=>x.key==='scout-3') ?? {},'name'),false,'the rejected Save never reaches the live config');
+  builtinEditor.cancel();
+  assert.equal(Object.hasOwn(builtinEditor.state.draft,'scout-3'),false,'the rejected row is gone after cancel');
+}
+// Built-in rows keep their own names: the guard is custom-key only.
+builtinEditor.update('works',{name:'工部尚书'});
+assert.equal(await builtinEditor.save(),true,'a built-in row may still carry its office name');
+assert.equal(builtinForm.getSnapshot().value.members.find(x=>x.key==='works').name,'工部尚书','the built-in name round-trips');
+// The error copy exists in both dictionaries.
+assert.equal(typeof client.zh['member.error.nameBuiltin'],'string','zh carries the builtin-name error copy');
+assert.equal(typeof client.en['member.error.nameBuiltin'],'string','en carries the builtin-name error copy');
+// --- P3: effort is trimmed before validation, like the host clampEffort ----
+const trimForm=form({members:[{key:'lead',name:'',prompt:'',mode:'',model:'',reasoningEffort:''}]},'1');
+const trimEditor=client.createMemberEditor(trimForm,()=>{});
+trimEditor.connect();
+trimEditor.update('lead',{reasoningEffort:'  high  '});
+assert.equal(await trimEditor.save(),true,'an effort with stray spaces is normalised, not rejected');
+assert.equal(trimForm.getSnapshot().value.members[0].reasoningEffort,'high','the stored effort is the trimmed value');
+trimEditor.update('lead',{reasoningEffort:'   '});
+assert.equal(await trimEditor.save(),true,'an all-space effort collapses to empty');
+assert.equal(Object.hasOwn(trimForm.getSnapshot().value.members[0],'reasoningEffort'),false,'the all-space effort is omitted from the stored payload');
+trimEditor.update('lead',{reasoningEffort:' bad effort! '});
+assert.equal(await trimEditor.save(),false,'a hostile effort still rejects after trim');
+console.log('PASS builtin-name guard and trimmed effort: custom rows reject office names/aliases, built-ins keep theirs, effort matches host clampEffort');

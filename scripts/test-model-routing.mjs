@@ -10,7 +10,24 @@ assert.equal((await route()).r.model,'model+variant');
 for(const name of ['dalisi-pingshi','dalisi.qing','大理寺评事','大理寺卿']){member={role:'teammate',name};assert.equal((await route()).r.model,'@org/model');}
 for(const name of ['lead','dalisiX','x-dalisi']){member={role:'teammate',name};assert.equal((await route()).r.model,'seed');}
 member={role:'lead',name:'lead'};preset='standard';assert.equal((await route()).r.model,'seed');
-preset='cabinet';config.members=[];assert.deepEqual((await route()).r,defaults);
+// Legacy (no agent.model) hosts: a member route with an effort must take the
+// whole member route, never a partial merge that keeps the native provider/model.
+preset='cabinet';config.members=[{key:'lead',model:'local/model+variant',reasoningEffort:'high'}];
+member={role:'lead',name:'lead'};
+const efforted=await route();
+assert.deepEqual(efforted.r,{provider:'local',model:'model+variant',reasoningEffort:'high'});
+config.members=[{key:'lead',model:'local/model+variant'}];
+assert.deepEqual((await route()).r,{provider:'local',model:'model+variant'});
+config.members=[];assert.deepEqual((await route()).r,defaults);
+// CI (test-model-selection.cjs, "Official model APIs (0.2.1-rc.5)"): with no
+// member model the route falls back to the deployment default. A default that
+// only differs in effort (low) must NOT stamp itself over the native high when
+// both sit on the same route — a default is not an explicit per-member request.
+defaults={provider:'seed',model:'seed',reasoningEffort:'low'};
+const fallback=await route();
+assert.deepEqual(fallback.r,{provider:'seed',model:'seed',reasoningEffort:'high'},'same route keeps the native effort, not the deployment default');
+assert.equal(fallback.a.variables.reasoningEffort,undefined,'the prompt assembly does not stamp the default effort on an unchanged route either');
+defaults={provider:'native',model:'default'};
 services.agentPresets=undefined;assert.equal((await route()).r.model,'seed');
 off();assert.equal(Object.keys(callbacks).length,0);
 const effects=[],events={};services.agents={list:()=>[agent]};

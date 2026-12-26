@@ -93,7 +93,11 @@ const PAGE_NOW = Date.now();
 // ageOf 保序：原值越大 ⇒ 时间越新，且所有映射结果都落在最近 ~12 天内
 // （小于 30 天窗口，不会触发新鲜度过滤），既有排序断言的语义不变。
 const ageOf = (value) => PAGE_NOW - (1000000 - value);
-const exportList = 'return { inject, apply, avatarFor, displayName, chatBubbleName, chatBubbleNames, bureauOf, CabinetPanel, MemberCard, MemberDispatch, TaskLine, buildConnectorPaths, zh, en, BUREAUX, AVATARS, setMemberConfig, memberLabel, configuredAvatar, configuredPrompt, factoryPromptFor, DEFAULT_MEMBER_PROMPTS, DEFAULT_LEAD_PROMPT, CabinetMemberSettings, MemoryPluginCard, memoryPluginInstalledOf, SETTINGS_TABS, formatTokenCount, formatElapsed, tokenTotalOf, usageFor, planProjectionRequests, teamUsageOf, groupChatFold, markdownBlocksOf, markdownBlocksCached, inlineMarkdownTokens, markdownLinkHref, modelOptionsOf, modelCatalogNotice, modelSelectionOf, cabinetSessionChoices, cabinetSessionFilters, cabinetSessionGroups, defaultCabinetSession, CabinetMarkdown, CabinetPage, CabinetPanelIcon, GroupChatRow, STYLE_CSS, cabinetGroupMemberStates, mergeGroupChat, cabinetChatViewRows, chatStampNeeded, nearChatBottom, scrollChatToBottom, scrollFollowingTail, cabinetScopeRows, openCabinetSession };';
+// Avatar-decode seam for the in-flight upload test: the default rejection is
+// behaviour-identical to the harness having no createImageBitmap (decode
+// error); a test may swap impl to hold a decode open across a cancel.
+const bitmapGate = { impl: () => Promise.reject(new Error('createImageBitmap unavailable')) };
+const exportList = 'return { inject, apply, avatarFor, displayName, chatBubbleName, chatBubbleNames, bureauOf, CabinetPanel, MemberCard, MemberDispatch, TaskLine, buildConnectorPaths, zh, en, BUREAUX, AVATARS, setMemberConfig, memberLabel, configuredAvatar, configuredPrompt, factoryPromptFor, DEFAULT_MEMBER_PROMPTS, DEFAULT_LEAD_PROMPT, CabinetMemberSettings, MemoryPluginCard, memoryPluginInstalledOf, formatTokenCount, formatElapsed, tokenTotalOf, usageFor, planProjectionRequests, teamUsageOf, groupChatFold, markdownBlocksOf, markdownBlocksCached, inlineMarkdownTokens, markdownLinkHref, modelOptionsOf, modelCatalogNotice, modelSelectionOf, cabinetSessionChoices, cabinetSessionFilters, cabinetSessionGroups, defaultCabinetSession, CabinetMarkdown, CabinetPage, CabinetPanelIcon, GroupChatRow, STYLE_CSS, cabinetGroupMemberStates, mergeGroupChat, cabinetChatViewRows, chatStampNeeded, nearChatBottom, scrollChatToBottom, scrollFollowingTail, cabinetScopeRows, openCabinetSession, setMemberWriter };';
 runInNewContext(source.replace(exportPoint, exportList), {
   setTimeout: (fn, ms) => setTimeout(fn, ms === 120000 ? 20 : ms), clearTimeout,
   Date: RealmDate,
@@ -103,6 +107,7 @@ runInNewContext(source.replace(exportPoint, exportList), {
   // the VM realm has no web globals, so the host AbortController stands in.
   AbortController,
   console,
+  createImageBitmap: (file) => bitmapGate.impl(file),
   localStorage: pluginSpecStorage, window: { __ModuleLoader__: { load: ({ factory }) => {
     client = factory((name) => {
       // The web boot seeds the primitives table; this harness deliberately does
@@ -1063,49 +1068,46 @@ const mountSettings = (props) => {
   settingsCursor = 0;
   return () => { settingsCursor = 0; return elements(settingsClient.CabinetMemberSettings(props)); };
 };
-const tabButton = (nodes, id) => nodes.find((node) => node.props?.['data-cabinet-settings-tab'] === id);
+const editButton = (nodes, key) => nodes.find((node) => node.props?.['data-cabinet-member-edit'] === key);
 
 const renderSettings = mountSettings({ t: (key) => key });
 let nodes = renderSettings();
-assert.deepEqual(['members', 'avatars', 'models', 'prompts', 'plugin'].map((id) => tabButton(nodes, id)?.props['data-cabinet-settings-tab']),
-  ['members', 'avatars', 'models', 'prompts', 'plugin'], 'the settings page exposes five tabs in order');
-assert.equal(tabButton(nodes, 'members').props['data-cabinet-settings-active'], '1', 'the members tab starts active');
-assert.ok(nodes.some((node) => node.props?.key === 'name'), 'members tab shows the name field');
-assert.ok(!nodes.some((node) => node.props?.key === 'pi'), 'prompt textarea is not on the members tab');
-assert.ok(!nodes.some((node) => node.props?.key === 'builtin'), 'avatar row is not on the members tab');
+// The tab bar is gone: one member list, one modal. Every form field lives
+// behind the modal; the list carries identity plus an edit entry per row.
+assert.equal(nodes.filter((node) => node.props?.['data-cabinet-settings-tab'] !== undefined).length, 0, 'the settings page exposes no tabs');
+assert.equal(nodes.filter((node) => node.props?.['data-cabinet-member-row'] !== undefined).length, 6, 'the list shows the six built-in members in order');
+assert.ok(nodes.some((node) => node.props?.['data-cabinet-member-edit'] === 'lead'), 'each row carries an edit entry');
+assert.ok(nodes.some((node) => node.props?.['data-cabinet-member-add'] !== undefined), 'the list offers an add entry');
+assert.ok(!nodes.some((node) => node.props?.['data-cabinet-member-modal'] !== undefined), 'the modal stays closed until an edit entry is clicked');
+// No form fields on the list itself: name/model/prompt/avatar all sit in the modal.
+assert.ok(!nodes.some((node) => node.props?.key === 'pi'), 'prompt textarea is not on the list');
+assert.ok(!nodes.some((node) => node.props?.key === 'builtin'), 'avatar row is not on the list');
+assert.ok(!nodes.some((node) => node.props?.key === 'ml'), 'model field is not on the list');
 assert.ok(nodes.some((node) => node.props?.key === 'head'), 'row head stays visible so members remain identifiable');
-// The card lives inside the plugin tab now: absent by default, shown while the
-// tab is active, and it is still the content directly above save/cancel there.
-assert.equal(nodes.findIndex((node) => node.props?.['data-cabinet-plugin-card']), -1, 'the memory-plugin card is not on the default members tab');
-tabButton(nodes, 'plugin').props.onClick();
-nodes = renderSettings();
-const cardAt = nodes.findIndex((node) => node.props?.['data-cabinet-plugin-card']);
-const saveAt = nodes.findIndex((node) => node.props?.key === 'save');
-assert.ok(cardAt >= 0, 'clicking the plugin tab shows the memory-plugin card');
-assert.ok(saveAt > cardAt, 'the card sits directly above the save/cancel row while its tab is active');
-assert.ok(!nodes.some((node) => node.props?.key === 'fields'), 'the plugin tab renders no members fieldset: its own content is the plugin card, and member shells without their sections would only be empty head rows');
-tabButton(nodes, 'members').props.onClick();
-nodes = renderSettings();
-assert.ok(!nodes.some((node) => node.props?.['data-cabinet-plugin-card']), 'leaving the plugin tab hides the card again');
-assert.ok(nodes.some((node) => node.props?.key === 'cancel'), 'cancel survives the restructure');
+assert.ok(nodes.some((node) => node.props?.['data-cabinet-plugin-card'] !== undefined), 'the memory-plugin card sits at the bottom of the page');
+assert.ok(nodes.some((node) => node.props?.['data-cabinet-settings-refresh'] !== undefined), 'the catalog refresh stays on the page');
 
-tabButton(nodes, 'models').props.onClick();
+// Open the lead member's modal: the form fields appear there, and the modal
+// carries the model state copy the old models tab used to show.
+editButton(nodes, 'lead').props.onClick();
 nodes = renderSettings();
-assert.equal(tabButton(nodes, 'models').props['data-cabinet-settings-active'], '1', 'clicking a tab activates it');
-assert.ok(nodes.some((node) => node.props?.['data-cabinet-settings-refresh'] === '1'), 'the catalog refresh moved into the models tab');
-assert.ok(nodes.some((node) => node.props?.key === 'ml'), 'models tab shows the model field');
-assert.ok(!nodes.some((node) => node.props?.key === 'name'), 'name field is not on the models tab');
+const modal = nodes.find((node) => node.props?.['data-cabinet-member-modal'] === 'lead');
+assert.ok(modal, 'clicking edit opens the member modal');
+assert.equal(modal.props.role, 'dialog', 'the modal is a dialog');
+assert.equal(modal.props['aria-modal'], 'true', 'the modal is aria-modal');
+assert.ok(nodes.some((node) => node.props?.key === 'ni'), 'the modal shows the name field');
+assert.ok(nodes.some((node) => node.props?.key === 'pi'), 'the modal shows the prompt textarea');
+assert.ok(nodes.some((node) => node.props?.key === 'builtin'), 'the modal shows the avatar row');
+assert.ok(nodes.some((node) => node.props?.key === 'ml'), 'the modal shows the model field');
+assert.ok(nodes.some((node) => node.props?.key === 'effect'), 'the modal states the choice takes effect');
+assert.ok(nodes.some((node) => node.props?.['data-cabinet-model-risk'] === 'fail-closed'), 'the modal states the fail-closed risk');
+assert.ok(nodes.some((node) => node.props?.key === 'save'), 'the modal carries save');
 
-tabButton(nodes, 'prompts').props.onClick();
+// Closing the modal returns to the list with no form fields left behind.
+nodes.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
 nodes = renderSettings();
-assert.ok(nodes.some((node) => node.props?.key === 'pi'), 'prompts tab shows the prompt textarea');
-assert.ok(!nodes.some((node) => node.props?.key === 'ml'), 'model field is not on the prompts tab');
-
-tabButton(nodes, 'avatars').props.onClick();
-nodes = renderSettings();
-assert.ok(nodes.some((node) => node.props?.key === 'builtin'), 'avatars tab shows the portrait row');
-assert.ok(!nodes.some((node) => node.props?.key === 'pi'), 'prompt textarea is not on the avatars tab');
-assert.ok(nodes.some((node) => node.props?.key === 'head'), 'row head stays visible on every member tab');
+assert.ok(!nodes.some((node) => node.props?.['data-cabinet-member-modal'] !== undefined), 'the close entry closes the modal');
+assert.ok(!nodes.some((node) => node.props?.key === 'pi'), 'the prompt textarea is gone once the modal closes');
 
 // Memory-plugin card: no channel degrades loudly, the installed state offers
 // update (never one-click install), specs stay off the card face, the version
@@ -1320,13 +1322,11 @@ pluginSpecStore.delete('cabinet.memoryPluginSpec');
 // language only) and every tab id is translatable.
 const zhSettingsKeys = Object.keys(client.zh).filter((key) => key.startsWith('settings.'));
 const enSettingsKeys = Object.keys(client.en).filter((key) => key.startsWith('settings.'));
-assert.ok(zhSettingsKeys.length >= 17, 'settings copy exists in zh, got ' + zhSettingsKeys.length);
-
-
+assert.ok(zhSettingsKeys.length >= 12, 'settings copy exists in zh, got ' + zhSettingsKeys.length);
 assert.deepEqual(zhSettingsKeys.slice().sort(), enSettingsKeys.slice().sort(), 'zh and en settings keys must match exactly');
-for (const id of ['members', 'avatars', 'models', 'prompts', 'plugin']) {
-  assert.ok(zhSettingsKeys.includes('settings.tab.' + id), 'tab label present in zh: ' + id);
-}
+// The tab bar is gone: no settings.tab.* label may survive in either language.
+assert.equal(zhSettingsKeys.filter((key) => key.startsWith('settings.tab.')).length, 0, 'no zh tab labels remain');
+assert.equal(enSettingsKeys.filter((key) => key.startsWith('settings.tab.')).length, 0, 'no en tab labels remain');
 for (const key of ['settings.plugin.install', 'settings.plugin.installing', 'settings.plugin.installed', 'settings.plugin.update', 'settings.plugin.versionFallback', 'settings.plugin.restartRequired', 'settings.plugin.unavailable']) {
   assert.ok(zhSettingsKeys.includes(key), 'plugin card copy present: ' + key);
 }
@@ -1339,7 +1339,13 @@ for (const key of ['settings.plugin.specLabel', 'settings.plugin.specPlaceholder
   assert.ok(zhSettingsKeys.includes(key), 'local-source copy present: ' + key);
   assert.ok(enSettingsKeys.includes(key), 'local-source copy present in en: ' + key);
 }
-console.log('PASS: five settings tabs switch by section; the plugin card keeps specs off its face, renders highlight lines and the local-source override box, offers update with a visible version, falls back from a failing override to the registry default, and echoes failures verbatim with the tried specs; bilingual settings keys match');
+// The member list/modal copy lives outside the settings.* namespace and must be
+// bilingual too: one key, two languages, no key missing on either side.
+for (const key of ['member.edit', 'member.add', 'member.remove', 'member.avatar', 'member.custom.key', 'member.model.unset', 'member.effort', 'member.effort.default', 'member.effort.none', 'member.context', 'member.context.window', 'member.context.unknown', 'member.error.name', 'member.error.nameDuplicate', 'member.error.key', 'member.error.effort', 'member.error.limit']) {
+  assert.ok(Object.hasOwn(client.zh, key), 'zh copy present: ' + key);
+  assert.ok(Object.hasOwn(client.en, key), 'en copy present: ' + key);
+}
+console.log('PASS: settings page has no tab labels left (zh/en), the plugin card keeps specs off its face, renders highlight lines and the local-source override box, offers update with a visible version, falls back from a failing override to the registry default, and echoes failures verbatim with the tried specs; the member list/modal copy is bilingual');
 
 // Installation state machine uses the real remote Result envelope.
 for (const scenario of ['success','install-failed','enable-failed','missing-wait','timeout','restart','update','missing-enable','wait-null','wait-failed']) {
@@ -1970,7 +1976,8 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
   assert.equal(findNodes(first.tree, (node) => node.props?.['data-cabinet-groupchat-input'] !== undefined).length, 0, 'the right pane carries no composer');
   assert.equal(findNodes(first.tree, (node) => node.props?.['data-cabinet-groupchat-row'] !== undefined).length, 0, 'the right pane renders no chat rows');
   assert.ok(findNodes(first.tree, (node) => node.props?.['data-cabinet-node'] !== undefined).length > 0, 'the roster tree still renders on the default tab');
-  assert.deepEqual(Array.from(client.SETTINGS_TABS), ['members', 'avatars', 'models', 'prompts', 'plugin'], 'the five settings tabs are untouched');
+  // The settings page dropped its tab bar: assert the removal directly.
+  assert.equal(typeof client.SETTINGS_TABS, 'undefined', 'the settings tab list is gone');
   first.stop();
   assert.equal(retainCalls.length, 0, 'the roster view retains nothing');
 
@@ -3457,7 +3464,7 @@ console.log('PASS 内阁 Bot section removal: no section box, office rows, 现�
     hookStates.slots.length = 0;
   }
 }
-console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 tab, rows or composer) while the group chat is mounted through the standalone 内阁 page, which retains/releases its selected SessionId, settings tabs untouched, retain first argument is a SessionId string with source cabinetGroupChat, messages merge in time order with officer portrait/name and body, the user\'s own durable prompt renders as 「你」 with no bureau name or portrait while injected user-role rows are filtered, the composer queues prompt(parts,\'queue\') to the Lead session and keeps its draft across re-renders, refuses duplicates while sending and degrades to a disabled hint without a SessionFace, long replies (>12 lines or 600+ chars) fold with 展开/收起 and short ones do not, only the newest 30 rows mount until 显示更早, the fold cache reuses an unchanged window revision instead of re-reading entries, two tool calls collapse to 「2 个工具」, a failed member degrades to 不可用, the bilingual empty state renders, a tab switch and unmount each release every reference exactly once, the 5s tick folds an appended window, and two text-delta frames concatenate inside one message');
+console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 tab, rows or composer) while the group chat is mounted through the standalone 内阁 page, which retains/releases its selected SessionId, the settings page carries no tab bar, retain first argument is a SessionId string with source cabinetGroupChat, messages merge in time order with officer portrait/name and body, the user\'s own durable prompt renders as 「你」 with no bureau name or portrait while injected user-role rows are filtered, the composer queues prompt(parts,\'queue\') to the Lead session and keeps its draft across re-renders, refuses duplicates while sending and degrades to a disabled hint without a SessionFace, long replies (>12 lines or 600+ chars) fold with 展开/收起 and short ones do not, only the newest 30 rows mount until 显示更早, the fold cache reuses an unchanged window revision instead of re-reading entries, two tool calls collapse to 「2 个工具」, a failed member degrades to 不可用, the bilingual empty state renders, a tab switch and unmount each release every reference exactly once, the 5s tick folds an appended window, and two text-delta frames concatenate inside one message');
 
 // ── task-47: markdown subset, model catalog states, standalone 内阁 page ──
 {
@@ -3608,7 +3615,8 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
   assert.ok(client.zh['member.model.failClosed'].includes('fail-closed'), 'the fail-closed failure mode is spelled out');
   const renderModelTab = mountSettings({ t: (key) => client.zh[key] || key });
   let settingsNodes = renderModelTab();
-  tabButton(settingsNodes, 'models').props.onClick();
+  // The model picker moved behind the per-member modal: open the lead member.
+  settingsNodes.find((node) => node.props?.['data-cabinet-member-edit'] === 'lead').props.onClick();
   settingsNodes = renderModelTab();
   const appliedNode = settingsNodes.find((node) => node.props?.['data-cabinet-model-active'] === '1');
   const riskNode = settingsNodes.find((node) => node.props?.['data-cabinet-model-risk'] === 'fail-closed');
@@ -3856,7 +3864,7 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
   settingsEntry.props.onClick();
   resetHookCursor();
   const settingsOpen = elements(client.CabinetPage(pageProps));
-  assert.ok(settingsOpen.some((node) => node.props?.['data-cabinet-settings-tab'] === 'members'), 'the entry opens the member settings inside the page');
+  assert.ok(settingsOpen.some((node) => node.props?.['data-cabinet-member-row'] !== undefined), 'the entry opens the member list inside the page');
   assert.equal(settingsOpen.find((node) => node.props?.['data-cabinet-page-settings'] !== undefined).props.style.display, 'flex', 'opening the entry swaps the left column to settings');
   assert.equal(settingsOpen.find((node) => node.props?.['data-cabinet-page-list'] !== undefined).props.style.display, 'none', 'the conversation list steps aside while settings are open');
   const closeSettings = settingsOpen.find((node) => node.props?.['data-cabinet-settings-close'] !== undefined);
@@ -3870,6 +3878,320 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
   const picked = elements(client.CabinetPage(pageProps));
   assert.equal(picked.find((node) => node.props?.['data-cabinet-page-session'] !== undefined).props.value, 's-new', 'a manual pick is remembered in session-local state');
   persistentRefs = null;
+
+  // ---- 设置页成员解析：0.3 形状走 subagentCatalog，0.2 形状不回退（审计 MEDIUM）----
+  const openSettingsFor = async (listFixture, memberKey) => {
+    persistentRefs = { cursor: 0, slots: [] };
+    resetHookCursor();
+    const fixtureProps = { useSessions: (select) => select(listFixture), useSessionStatus: (select) => select(new Map()), t: (key) => client.zh[key] || key };
+    let tree = elements(client.CabinetPage(fixtureProps));
+    const entry = tree.find((node) => node.props?.['data-cabinet-conversation-settings'] !== undefined);
+    assert.ok(entry, 'the fixture page carries its settings entry');
+    entry.props.onClick();
+    resetHookCursor();
+    tree = elements(client.CabinetPage(fixtureProps));
+    const row = tree.find((node) => node.props?.['data-cabinet-member-edit'] === memberKey);
+    assert.ok(row, 'the ' + memberKey + ' row resolves from the roster');
+    row.props.onClick();
+    resetHookCursor();
+    tree = elements(client.CabinetPage(fixtureProps));
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === memberKey), 'the ' + memberKey + ' modal opens');
+    const current = tree.find((node) => node.props?.['data-cabinet-model-current'] === memberKey);
+    const window_ = tree.find((node) => node.props?.['data-cabinet-context-window'] === memberKey);
+    persistentRefs = null;
+    // The harness createElement keeps children on the node, not in props.
+    const textOf = (node) => node === undefined ? '' : (node.children ?? []).map((child) => String(child)).join('');
+    return { current: textOf(current), window: textOf(window_) };
+  };
+  // 0.3 shape: agentTeam.members empty + subagentCatalog carries the member.
+  const list03 = {
+    ids: ['s-03'],
+    byId: { 's-03': { title: '0.3 首辅会话', updatedAt: ageOf(60) } },
+    projectionsBySession: {
+      's-03': { values: { agentTeam: { members: [], tasks: [] }, subagentCatalog: [{ id: 'm-hanlin', name: 'hanlin' }] } },
+      'm-hanlin': { values: { modelSelection: { next: { provider: 'p', model: 'edu' } }, contextPressure: { contextWindow: 123456 } } },
+    },
+  };
+  const out03 = await openSettingsFor(list03, 'hanlin');
+  assert.ok(out03.current.includes('p/edu'), '0.3: selectionOf resolves the catalog member id, got "' + out03.current + '"');
+  assert.ok(out03.window !== '' && out03.window !== (client.zh['member.context.unknown'] || ''), '0.3: projectionOf resolves the catalog member id, got "' + out03.window + '"');
+  // 0.2 shape: legacy agentTeam.members still resolve, no fallback needed.
+  const list02 = {
+    ids: ['s-l'],
+    byId: { 's-l': { title: '0.2 会话', updatedAt: ageOf(55) } },
+    projectionsBySession: {
+      's-l': { values: { agentTeam: { members: [{ name: 'lead', role: 'lead', id: 's-l' }, { name: 'works', role: 'teammate', id: 'm-works' }], tasks: [] } } },
+      'm-works': { values: { modelSelection: { next: { provider: 'native', model: 'default' } } } },
+    },
+  };
+  const out02 = await openSettingsFor(list02, 'works');
+  assert.ok(out02.current.includes('native/default'), '0.2: legacy member ids still resolve, got "' + out02.current + '"');
+  // 自定义成员：显示名（探路员）≠配置 key（custom1），0.3 catalog 只带运行时名。
+  // 没有 memberConfig 显示名解析时 selectionOf/projectionOf 拿不到 id（审计 MEDIUM）。
+  const customForm = {
+    getSnapshot: () => ({ status: 'ready', writable: true, revision: 7, value: { members: [{ key: 'custom1', name: '探路员', prompt: '', mode: 'custom', model: '', reasoningEffort: '' }] } }),
+    subscribe: () => () => {},
+  };
+  client.setMemberWriter(customForm);
+  client.setMemberConfig(customForm.getSnapshot().value);
+  const listCustom = {
+    ids: ['s-c'],
+    byId: { 's-c': { title: '自定义成员会话', updatedAt: ageOf(58) } },
+    projectionsBySession: {
+      's-c': { values: { agentTeam: { members: [], tasks: [] }, subagentCatalog: [{ id: 'm-hanlin', name: 'hanlin' }, { id: 'm-tan', name: '探路员' }] } },
+      'm-hanlin': { values: { modelSelection: { next: { provider: 'p', model: 'edu' } } } },
+      'm-tan': { values: { modelSelection: { next: { provider: 'p', model: 'tan' } }, contextPressure: { contextWindow: 65536 } } },
+    },
+  };
+  const outCustom = await openSettingsFor(listCustom, 'custom1');
+  assert.ok(outCustom.current.includes('p/tan'), 'custom member: selectionOf resolves the configured display name, got "' + outCustom.current + '"');
+  assert.ok(outCustom.window !== '' && outCustom.window !== (client.zh['member.context.unknown'] || ''), 'custom member: projectionOf resolves the configured display name, got "' + outCustom.window + '"');
+  client.setMemberWriter(null);
+  client.setMemberConfig({ members: [] });
+
+  // ---- 0.3 内置成员按运行时名解析（task-9）：gongbu-shangshu 等 slug 无 key，
+  //      memberFor 走 bureauOfName，多会话取 createdAt 最新；0.2 legacy 与 lead 不回退。
+  // ① 0.3 名册：agentTeam.members 空 + subagentCatalog 只带运行时名（无 key）。
+  {
+    const listSlug = {
+      ids: ['s-slug'],
+      byId: { 's-slug': { title: '0.3 运行时名会话', updatedAt: ageOf(64) } },
+      projectionsBySession: {
+        's-slug': { values: { agentTeam: { members: [], tasks: [] }, subagentCatalog: [
+          { id: 's-gb', name: 'gongbu-shangshu', createdAt: 1 },
+          { id: 's-gb2', name: 'gongbu-shangshu-2', createdAt: 2 },
+        ] } },
+        's-gb': { values: { modelSelection: { next: { provider: 'old', model: 'stale' } } } },
+        's-gb2': { values: {
+          modelSelection: { next: { provider: 'magpie', model: 'xiaomi/mimo-v2.6-flash' } },
+          contextPressure: { contextWindow: 123456 },
+        } },
+      },
+    };
+    const outSlug = await openSettingsFor(listSlug, 'works');
+    assert.ok(outSlug.current.includes('magpie/xiaomi/mimo-v2.6-flash'),
+      '0.3 runtime-name: built-in works resolves via bureauOfName to the newest createdAt session, got "' + outSlug.current + '"');
+    assert.ok(outSlug.current.includes(client.zh['member.model.current'] || '当前模型'),
+      '0.3 runtime-name: the current-model line renders, got "' + outSlug.current + '"');
+    assert.ok(outSlug.window.includes('123K') && !outSlug.window.includes(client.zh['member.context.unknown'] || '未知'),
+      '0.3 runtime-name: the newest session carries the context window, got "' + outSlug.window + '"');
+  }
+  // ② 0.2 legacy：agentTeam.members 带 key='works' 的条目，原精确匹配路径不变。
+  {
+    const listLegacy = {
+      ids: ['s-legacy'],
+      byId: { 's-legacy': { title: '0.2 legacy', updatedAt: ageOf(62) } },
+      projectionsBySession: {
+        's-legacy': { values: { agentTeam: { members: [
+          { name: 'lead', role: 'lead', id: 's-legacy' },
+          { name: 'works', key: 'works', role: 'teammate', id: 'm-legacy' },
+        ], tasks: [] } } },
+        'm-legacy': { values: { modelSelection: { next: { provider: 'legacy', model: 'route' } }, contextPressure: { contextWindow: 4096 } } },
+      },
+    };
+    const outLegacy = await openSettingsFor(listLegacy, 'works');
+    assert.ok(outLegacy.current.includes('legacy/route'),
+      '0.2 legacy: the key match still resolves, got "' + outLegacy.current + '"');
+    assert.ok(outLegacy.window.includes('4.1K'),
+      '0.2 legacy: the context window still resolves, got "' + outLegacy.window + '"');
+  }
+
+  // My fixtures render through `elements`, which queues CabinetPage effects;
+  // drain them here so scenario d starts from a clean effect queue (harness
+  // convention, cf. recordedEffects.length = 0 elsewhere).
+  recordedEffects.length = 0;
+
+  // 场景 d（HOLD/task-7）：模态取消走 cancelModal——列表未保存改动保留、模态改动
+  // 丢弃、不误提交；干净列表时取消仍全量 adopt（丢弃新增自定义行）。另含 MEDIUM1：
+  // 外部同步删掉模态正在编辑的成员时，渲染不崩（promptOf 容错）且模态自动关闭。
+  {
+    const flushEffects = () => {
+      const queued = recordedEffects.splice(0, recordedEffects.length);
+      for (const entry of queued) entry.fn();
+    };
+    const liveForm = (() => {
+      let listener = null;
+      let snap = { status: 'ready', writable: true, revision: 11, value: { members: [{ key: 'custom1', name: '探路员', prompt: '', mode: 'custom', model: '', reasoningEffort: '' }], associationMode: false } };
+      return {
+        getSnapshot: () => snap,
+        subscribe: (fn) => { listener = fn; return () => { listener = null; }; },
+        emit: (next) => { snap = next; if (listener) listener(); },
+      };
+    })();
+    client.setMemberWriter(liveForm);
+    client.setMemberConfig(liveForm.getSnapshot().value);
+    persistentRefs = { cursor: 0, slots: [] };
+    resetHookCursor();
+    const pageProps = { useSessions: (select) => select(list03), useSessionStatus: (select) => select(new Map()), t: (key) => client.zh[key] || key };
+    const render = () => { resetHookCursor(); return elements(client.CabinetPage(pageProps)); };
+    let tree = render();
+    tree.find((node) => node.props?.['data-cabinet-conversation-settings'] !== undefined).props.onClick();
+    tree = render();
+    // 列表改动：关联开关打开 → dirty、保存栏出现。
+    const sw = tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined);
+    assert.ok(sw, 'd: the association switch renders');
+    sw.props.onChange({ target: { checked: true } });
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'd: the list edit turns the save bar on');
+    assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, true, 'd: the association draft is on');
+    // 打开首辅模态改显示名（模态内改动，未保存）。
+    tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'lead').props.onClick();
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'lead'), 'd: the lead modal opens');
+    const nameInput = tree.find((node) => node.props?.placeholder === (client.zh['member.name.placeholder'] || ''));
+    assert.ok(nameInput, 'd: the runtime-name input renders inside the modal');
+    nameInput.props.onChange({ target: { value: '首辅改' } });
+    tree = render();
+    // 模态取消：模态改动丢弃、列表改动保留、不误提交。
+    tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'lead'), 'd: cancel closes the modal');
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'd: cancel keeps the unsaved list edit (save bar still on)');
+    assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, true, 'd: cancel keeps the association draft');
+    const leadRow = tree.find((node) => node.props?.['data-cabinet-member-row'] === 'lead');
+    assert.ok(leadRow !== undefined && !JSON.stringify(leadRow).includes('首辅改'), 'd: cancel discards the modal display-name edit (nothing submitted)');
+    // 列表取消仍全量 adopt：回到保存态。
+    tree.find((node) => node.props?.['data-cabinet-list-cancel'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'd: the list cancel returns to the saved state');
+    assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, false, 'd: the list cancel restores the saved association value');
+    // 干净态新增自定义行（custom1 已在表单里 → 新行是 custom2），模态取消 → 新行丢弃。
+    tree.find((node) => node.props?.['data-cabinet-member-add'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom2'), 'd: adding a custom row opens its modal');
+    tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-member-row'] === 'custom2'), 'd: cancelling from a clean list drops the freshly added custom row (legacy cancel)');
+    // MEDIUM1：打开 custom1 模态 → 外部同步删掉该成员 → 渲染不崩、模态自动关闭。
+    tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+    tree = render();
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'd: the custom1 modal opens');
+    flushEffects(); // editor.connect(): 订阅表单，后续 emit 触发 sync/adopt
+    liveForm.emit({ status: 'ready', writable: true, revision: 12, value: { members: [], associationMode: false } });
+    client.setMemberConfig({ members: [] });
+    tree = render(); // promptOf 容错：缺项渲染不抛
+    assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'medium1: rendering with the edited member removed does not crash');
+    flushEffects(); // 关闭 effect：editingKey 已不在 draft → 关模态
+    tree = render();
+    assert.ok(!tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'medium1: the modal closes once the member disappears from the draft');
+    client.setMemberWriter(null);
+    client.setMemberConfig({ members: [] });
+    persistentRefs = null;
+  }
+
+  // 复评两条 MEDIUM：①在途头像上传在模态取消后不得回写（cancelModal 先失效 epoch）；
+  // ②列表 dirty→模态 Save→关闭不得回滚刚保存的修改（快照 revision 过期即回退 legacy cancel）。
+  {
+    const flushEffects = () => {
+      const queued = recordedEffects.splice(0, recordedEffects.length);
+      for (const entry of queued) entry.fn();
+    };
+    const makeForm = (members, revision) => {
+      let listener = null;
+      let snap = { status: 'ready', writable: true, revision, value: { members, associationMode: false } };
+      const form = {
+        getSnapshot: () => snap,
+        subscribe: (fn) => { listener = fn; return () => { listener = null; }; },
+        mutate: async (ops, expected) => {
+          if (expected !== snap.revision) return false;
+          const value = JSON.parse(JSON.stringify(snap.value));
+          for (const op of ops) {
+            if (!op || op.op !== 'set' || !Array.isArray(op.path) || op.path.length === 0) return false;
+            let host = value;
+            for (let i = 0; i < op.path.length - 1; i++) host = host === null || host === undefined ? undefined : host[op.path[i]];
+            if (host === null || typeof host !== 'object') return false;
+            host[op.path[op.path.length - 1]] = op.value;
+          }
+          snap = { ...snap, revision: snap.revision + 1, value };
+          if (listener) listener();
+          return true;
+        },
+      };
+      return { form, emit: (next) => { snap = next; if (listener) listener(); }, get: () => snap };
+    };
+    const customRow = { key: 'custom1', name: '探路员', prompt: '', mode: 'custom', model: '', reasoningEffort: '' };
+    const pageProps = { useSessions: (select) => select(list03), useSessionStatus: (select) => select(new Map()), t: (key) => client.zh[key] || key };
+    const openSettings = () => {
+      persistentRefs = { cursor: 0, slots: [] };
+      resetHookCursor();
+      const render = () => { resetHookCursor(); return elements(client.CabinetPage(pageProps)); };
+      let tree = render();
+      tree.find((node) => node.props?.['data-cabinet-conversation-settings'] !== undefined).props.onClick();
+      return { render, get tree() { return render(); } };
+    };
+
+    // ①在途上传：解码挂起 → 关模态（列表 dirty，走 cancelModal 快照分支）→ resolve 不回写。
+    {
+      const f = makeForm([customRow], 21);
+      client.setMemberWriter(f.form);
+      client.setMemberConfig(f.get().value);
+      const views = openSettings();
+      let tree = views.render();
+      tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.onChange({ target: { checked: true } });
+      tree = views.render();
+      assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'upload-cancel: the list is dirty before the modal opens');
+      tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+      tree = views.render();
+      assert.ok(tree.some((node) => node.props?.['data-cabinet-member-modal'] === 'custom1'), 'upload-cancel: the custom modal opens');
+      const fileInput = tree.find((node) => node.props?.type === 'file');
+      assert.ok(fileInput, 'upload-cancel: the avatar file input renders');
+      let release;
+      bitmapGate.impl = () => new Promise((resolve) => { release = resolve; });
+      fileInput.props.onChange({ target: { files: [{ type: 'image/png', size: 2048 }], value: '' } });
+      tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+      tree = views.render();
+      release({ width: 96, height: 96, close() {} });
+      await tick();
+      await tick();
+      tree = views.render();
+      tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+      tree = views.render();
+      const decodeCopy = client.zh['member.error.decode'] || '';
+      const rendered = JSON.stringify(tree);
+      assert.ok(decodeCopy !== '' && !rendered.includes(decodeCopy), 'upload-cancel: the cancelled decode writes no error back into the restored draft');
+      // The harness has no canvas, so normalizeAvatarFile resolves with the decode
+      // error — that error field is exactly what an un-invalidated upload would
+      // write back (the url branch is unreachable here and not asserted).
+      tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+      bitmapGate.impl = () => Promise.reject(new Error('createImageBitmap unavailable'));
+      client.setMemberWriter(null);
+      client.setMemberConfig({ members: [] });
+      persistentRefs = null;
+    }
+
+    // ②模态 Save 后关闭：快照 revision 已过期，不得回滚保存结果、不得重新置 dirty。
+    {
+      const f = makeForm([customRow], 31);
+      client.setMemberWriter(f.form);
+      client.setMemberConfig(f.get().value);
+      const views = openSettings();
+      let tree = views.render();
+      tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.onChange({ target: { checked: true } });
+      tree = views.render();
+      assert.ok(tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'modal-save: the list edit is dirty');
+      tree.find((node) => node.props?.['data-cabinet-member-edit'] === 'custom1').props.onClick();
+      tree = views.render();
+      const nameInput = tree.find((node) => node.props?.placeholder === (client.zh['member.name.placeholder'] || ''));
+      assert.ok(nameInput, 'modal-save: the runtime-name input renders');
+      nameInput.props.onChange({ target: { value: '探路员B' } });
+      tree = views.render();
+      const modalSave = tree.find((node) => node.props?.['data-cabinet-member-save'] !== undefined);
+      assert.ok(modalSave && modalSave.props.disabled === false, 'modal-save: the modal save button is enabled');
+      modalSave.props.onClick();
+      await tick();
+      await tick();
+      assert.equal(f.get().revision, 32, 'modal-save: the form revision advanced, got ' + f.get().revision);
+      tree.find((node) => node.props?.['data-cabinet-member-modal-close'] !== undefined).props.onClick();
+      tree = views.render();
+      const row = tree.find((node) => node.props?.['data-cabinet-member-row'] === 'custom1');
+      assert.ok(row !== undefined && JSON.stringify(row).includes('探路员B'), 'modal-save: closing keeps the saved display name (no rollback)');
+      assert.ok(!tree.some((node) => node.props?.['data-cabinet-list-save'] !== undefined), 'modal-save: closing does not re-dirty the list');
+      assert.equal(tree.find((node) => node.props?.['data-cabinet-association-switch'] !== undefined).props.checked, true, 'modal-save: the association edit saved by the modal save stays on');
+      client.setMemberWriter(null);
+      client.setMemberConfig({ members: [] });
+      persistentRefs = null;
+    }
+  }
 
   // 第七批 B/C：成员消息全部可见 + 气泡配色与间距。
   {
@@ -3995,9 +4317,9 @@ for (const [label, block] of [['select', selectStyleBlock], ['option', optionSty
   assert.ok(/colorScheme:\s*'light dark'/.test(block), 'the shared ' + label + ' style also opts into the page color-scheme, so Chromium paints the popup for the right theme');
 }
 // 两处 select 复用同一个对象（不是复制一份）。
-assert.equal((source.match(/style:\s*\{\s*\.\.\.CABINET_SELECT_STYLE/g) || []).length, 2, 'both selects spread the one shared style object');
-// 每个 option 都用共用样式（会话下拉 1 个 + 模型下拉 3 个），且没有遗留的局部样式名。
-assert.ok((source.match(/style:\s*CABINET_OPTION_STYLE/g) || []).length >= 4, 'every option uses the one shared option style, got ' + (source.match(/style:\s*CABINET_OPTION_STYLE/g) || []).length);
+assert.equal((source.match(/style:\s*\{\s*\.\.\.CABINET_SELECT_STYLE/g) || []).length, 3, 'the session picker, the modal model select and the modal effort select all spread the one shared style object');
+// 每个 option 都用共用样式（会话下拉 + 模型下拉 + 档位下拉），且没有遗留的局部样式名。
+assert.ok((source.match(/style:\s*CABINET_OPTION_STYLE/g) || []).length >= 5, 'every option uses the one shared option style, got ' + (source.match(/style:\s*CABINET_OPTION_STYLE/g) || []).length);
 assert.equal((source.match(/style:\s*optionStyle/g) || []).length, 0, 'no leftover local optionStyle remains');
 // 源码层面：任何 select 都不许再用 transparent 背景（这正是本次根因）。
 assert.ok(!/h\('select'[\s\S]{0,400}?background:\s*'transparent'/.test(source), 'no select falls back to a transparent background');
