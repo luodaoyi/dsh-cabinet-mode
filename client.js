@@ -3181,7 +3181,11 @@ window.__ModuleLoader__.load({
 				const name = (typeof entry.name === 'string' && entry.name !== '') ? entry.name
 					: (typeof entry.label === 'string' ? entry.label : '');
 				if (name === '') continue;
-				push({ id, name, role: 'teammate', phase: 'active' });
+				// The catalog view carries createdAt (childCreatedAt); keep it so a
+				// built-in key with several runtime sessions can pick the newest.
+				const createdAt = typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt) ? entry.createdAt : undefined;
+				push(createdAt === undefined ? { id, name, role: 'teammate', phase: 'active' }
+					: { id, name, role: 'teammate', phase: 'active', createdAt });
 			}
 			return mapped.length > 0 ? mapped : (legacy ?? []);
 		}
@@ -7636,6 +7640,23 @@ return {
 				// 0.3 subagentCatalog entries carry the runtime name only — never the
 				// configured key — so a custom member (display name ≠ key) resolves
 				// through memberConfig. Built-in keys keep their original matching.
+				// DSH 0.3 catalog entries carry only the runtime name (gongbu-shangshu,
+				// hanlin-bianxiu, dalisi-qing-2 …), so a built-in key (works/hanlin/…)
+				// resolves through bureauOfName. One member may own several sessions
+				// (…, -2, -3): take the newest createdAt; without createdAt keep the
+				// first match so legacy order is untouched.
+				if (typeof key === 'string' && AVATAR_KEYS.includes(key)) {
+					let best;
+					let bestAt;
+					for (const member of members) {
+						if (member === null || typeof member !== 'object' || typeof member.name !== 'string') continue;
+						if (bureauOfName(member.name) !== key) continue;
+						const at = typeof member.createdAt === 'number' && Number.isFinite(member.createdAt) ? member.createdAt : undefined;
+						if (best === undefined) { best = member; bestAt = at; continue; }
+						if (at !== undefined && (bestAt === undefined || at > bestAt)) { best = member; bestAt = at; }
+					}
+					if (best !== undefined) return best;
+				}
 				const display = typeof key === 'string' && key !== '' ? String(memberConfig.names.get(key) || '').trim() : '';
 				if (display === '') return undefined;
 				return members.find((member) => member !== null && typeof member === 'object' && typeof member.name === 'string' && member.name.trim() === display);

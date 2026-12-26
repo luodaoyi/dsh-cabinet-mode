@@ -3949,6 +3949,58 @@ console.log('PASS 群聊 tab: the right pane keeps the roster only (no 群聊 ta
   client.setMemberWriter(null);
   client.setMemberConfig({ members: [] });
 
+  // ---- 0.3 内置成员按运行时名解析（task-9）：gongbu-shangshu 等 slug 无 key，
+  //      memberFor 走 bureauOfName，多会话取 createdAt 最新；0.2 legacy 与 lead 不回退。
+  // ① 0.3 名册：agentTeam.members 空 + subagentCatalog 只带运行时名（无 key）。
+  {
+    const listSlug = {
+      ids: ['s-slug'],
+      byId: { 's-slug': { title: '0.3 运行时名会话', updatedAt: ageOf(64) } },
+      projectionsBySession: {
+        's-slug': { values: { agentTeam: { members: [], tasks: [] }, subagentCatalog: [
+          { id: 's-gb', name: 'gongbu-shangshu', createdAt: 1 },
+          { id: 's-gb2', name: 'gongbu-shangshu-2', createdAt: 2 },
+        ] } },
+        's-gb': { values: { modelSelection: { next: { provider: 'old', model: 'stale' } } } },
+        's-gb2': { values: {
+          modelSelection: { next: { provider: 'magpie', model: 'xiaomi/mimo-v2.6-flash' } },
+          contextPressure: { contextWindow: 123456 },
+        } },
+      },
+    };
+    const outSlug = await openSettingsFor(listSlug, 'works');
+    assert.ok(outSlug.current.includes('magpie/xiaomi/mimo-v2.6-flash'),
+      '0.3 runtime-name: built-in works resolves via bureauOfName to the newest createdAt session, got "' + outSlug.current + '"');
+    assert.ok(outSlug.current.includes(client.zh['member.model.current'] || '当前模型'),
+      '0.3 runtime-name: the current-model line renders, got "' + outSlug.current + '"');
+    assert.ok(outSlug.window.includes('123K') && !outSlug.window.includes(client.zh['member.context.unknown'] || '未知'),
+      '0.3 runtime-name: the newest session carries the context window, got "' + outSlug.window + '"');
+  }
+  // ② 0.2 legacy：agentTeam.members 带 key='works' 的条目，原精确匹配路径不变。
+  {
+    const listLegacy = {
+      ids: ['s-legacy'],
+      byId: { 's-legacy': { title: '0.2 legacy', updatedAt: ageOf(62) } },
+      projectionsBySession: {
+        's-legacy': { values: { agentTeam: { members: [
+          { name: 'lead', role: 'lead', id: 's-legacy' },
+          { name: 'works', key: 'works', role: 'teammate', id: 'm-legacy' },
+        ], tasks: [] } } },
+        'm-legacy': { values: { modelSelection: { next: { provider: 'legacy', model: 'route' } }, contextPressure: { contextWindow: 4096 } } },
+      },
+    };
+    const outLegacy = await openSettingsFor(listLegacy, 'works');
+    assert.ok(outLegacy.current.includes('legacy/route'),
+      '0.2 legacy: the key match still resolves, got "' + outLegacy.current + '"');
+    assert.ok(outLegacy.window.includes('4.1K'),
+      '0.2 legacy: the context window still resolves, got "' + outLegacy.window + '"');
+  }
+
+  // My fixtures render through `elements`, which queues CabinetPage effects;
+  // drain them here so scenario d starts from a clean effect queue (harness
+  // convention, cf. recordedEffects.length = 0 elsewhere).
+  recordedEffects.length = 0;
+
   // 场景 d（HOLD/task-7）：模态取消走 cancelModal——列表未保存改动保留、模态改动
   // 丢弃、不误提交；干净列表时取消仍全量 adopt（丢弃新增自定义行）。另含 MEDIUM1：
   // 外部同步删掉模态正在编辑的成员时，渲染不崩（promptOf 容错）且模态自动关闭。
